@@ -1,0 +1,315 @@
+# AGENTS.md — Creative S/W Synth POC internals
+
+Purpose: run the real Creative AudioPCI VxD software synthesizer (`CTAUD9X.VXD`) in Unicorn and expose it as a MIDI-input/WAV-or-realtime-output CLI. The driver itself loads and parses ECW banks. Do not add a separate ECW parser unless explicitly replacing the driver path.
+
+## Mental model
+
+Two layers:
+
+1. **`synth_engine.py` — emulator + driver bridge**
+   - Loads `CTAUD9X.VXD` as a 32-bit LE image at `BASE=0x10000`.
+   - Provides minimal VxD interrupt, COS, memory, file, and stream shims.
+   - Boots the VxD and creates the driver's synth object, loads `DEFAULT.ECW` through the driver, exposes:
+     - `CreativeSynth.send_midi(mim_data_dword)`
+     - `CreativeSynth.render_block() -> 1024 bytes` (256 stereo int16 frames at 22050 Hz)
+2. **`synth_cli.py` — host application**
+   - WinMM MIDI input (`winmidi.py`).
+   - Realtime sounddevice output or WAV capture.
+   - Linear resampling fallback when output device rejects 22050 Hz.
+
+The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a driver audio block of **256 frames = 1024 bytes**. The emulated render path currently renders mono-synth content identically to both channels (observed L==R), matching the driver buffer.
+
+## Files and line landmarks
+
+| File | Key landmarks |
+|---|---|
+| `synth_engine.py` | Constants lines 29–44; `Emu.__init__` 48; `call` 177; `detect_call_arg_bytes` 208; `on_stub` 276; `on_intr` 525; `CreativeSynth` 618; boot in `__init__` 619–699 |
+| `synth_cli.py` | `build_parser` (usage/help groups and examples); `main`; WAV renderer `run_wav`; realtime renderer `run_realtime`; resampler class |
+| `winmidi.py` | WinMM bindings 39–58; `WinMidiInput` 72; `select_midi_input` 130 |
+| `le_image.py` | LE/MZ loader + relocation/fixup application (`load_le(vxd_path, BASE)`) |
+| `driver/CTAUD9X.VXD` | Bundled VxD image; default target for the emulator. |
+| `driver/DEFAULT.ECW` | Bundled default ECW bank loaded by the driver. |
+| `pyproject.toml` | Project metadata/dependencies (`capstone`, `numpy`, `sounddevice`, `unicorn`); `[tool.uv] package = false` so uv treats it as a virtual project. |
+| `uv.lock` | uv lockfile for the dependency graph. |
+
+`synth_engine.py` defines the default asset paths relative to the script:
+`DEFAULT_DRIVER_DIR = Path(__file__).resolve().parent / "driver"`,
+`DEFAULT_VXD = .../CTAUD9X.VXD`, `DEFAULT_ECW = .../DEFAULT.ECW`. `synth_cli.py` imports those defaults, so the POC works from any current working directory as long as the `driver/` subdirectory is present. `--vxd`/`--ecw` override them independently; when omitted, both default to the files in that script-relative `driver/` directory.
+
+## Emulator memory layout
+
+| Region | Constant | Value |
+|---|---|---|
+| VxD image | `BASE` | `0x00010000` |
+| Stack | `STACK` / `STACK_SIZE` | `0x00200000`, `0x20000` |
+| Return sentinel | `SENTINEL` | `0x00300000` (filled with `int3`; code hook stops on execution) |
+| Heap | `HEAP_BASE`–`HEAP_LIMIT` | `0x00400000`–`0x04400000` (64 MiB, 16-byte aligned bump allocator) |
+| Stub arena | `STUB_BASE`/`STUB_SIZE` | `0x04400000`, `0x100000` |
+| Fake misc | `FAKE_MISC` | `0x04500000`, `0x100000` |
+
+Hooks are installed only on the sentinel and the fake stub arena (`Emu.__init__`). Do **not** add a full-range Python code hook; Unicorn performance would collapse. Real driver code runs natively under Unicorn.
+
+`Emu.make_object(typ, n_methods=0x200)` allocates a fake COM object: object memory plus a vtable whose entries point at tiny `ret` stubs in `STUB_BASE`. Each stub's address is registered in `stub_map[addr] = (obj, index, typ)`. `on_stub` handles all fake interface methods. Keep stub handler stack cleanup exact (see Traps below).
+
+`Emu.alloc` is a simple bump allocator. Heap allocations are intentionally never freed; the POC is single-session.
+
+## VxD boot sequence (`CreativeSynth.__init__`)
+
+1. `load_le(vxd_path, BASE)` maps and relocates `CTAUD9X.VXD`.
+2. `e.call(BASE + 0x534EF, eax=0x1B)` invokes the VxD control dispatch entry with the dynamic-init request.
+3. Read `main = e.r32(BASE + 0x2F88C)` (global main object pointer created by init).
+4. `e.call(0x5D530, ecx=main)` initializes the main driver object and its COS/registry-ish glue.
+5. Create fake service objects:
+   - `IFA` — `IID 0x12A08`
+   - `IFB` — `IID 0x12988` (OS/file/memory service)
+   - `IFC` — `IID 0x12B38` (stream/buffer service)
+   - `ENG` — `IID 0x14898` (engine/stream factory interface)
+   - `STR` — emulator-only stream object returned by `ENG+0x18`
+6. Create synth:
+   - `out = alloc(4)`
+   - `e.call(0x30560, stack_args=(ifaceA, ifaceB, 0, out))`
+   - object pointer is written to `out`.
+7. Initialize secondary state:
+   - `e.call(0x309F0, stack_args=(synth + 4, 1))`
+   - must create non-null `[synth+0x30]` (engine/voice state). Driver fails/returns error if missing.
+8. Open/start ECW synth:
+   - `port_out = alloc(4)`
+   - `e.call(0x30B90, stack_args=(synth, 0, port_out))`
+   - driver queries `DEFAULT.ECW` path, opens/reads it through `IFB`, constructs the port object, and starts output.
+   - `port = [port_out]`; `state = [synth+0x30]`; `buf = [synth+0x48]`; `half_bytes = [synth+0x4c]` (observed `0x400`).
+9. On success, `CreativeSynth` holds:
+   - `self.synth` — synth object base
+   - `self.port` — port object returned by `0x30B90`
+   - `self.state` — `[synth+0x30]`
+   - `self.buf` — double-buffer pointer at `[synth+0x48]`
+   - `self.half_bytes` — `[synth+0x4c]`, should be `BLOCK_BYTES == 1024`
+
+## COM/service interface contracts implemented in `on_stub`
+
+Calling convention is cdecl-style stack args; fake methods receive `this` at `[esp+4]` and user args after that. `ret_with(..., ab=N)` advances `esp` by `4 + N` (return address + N bytes of args).
+
+### `IFB` — IID `0x12988`, OS/file/memory service
+
+Observed/implemented methods (`off = method_index * 4`, relative to object vtable):
+
+| Offset | Behavior |
+|---|---|
+| `0x00` | `QueryInterface(iid, out)`: returns `IFC` for `0x12B38`, else `IFB`; writes pointer to `out`. |
+| `0x04`/`0x08` | `AddRef`/`Release`: return 1 / 0. |
+| `0x0C` | `get_config(out)`: first call stores `config_out`; fills `out = 0`, `out+4 = 64` (voice count used as `[synth+0x2c]`). Subsequent calls with same out receive no overwrites because the driver reuses the block. |
+| `0x14` | Writes 0 to `out` (`args[1]`). |
+| `0x1C`/`0x20` | Lock/unlock-style calls: no-op, **8-byte arg cleanup**. |
+| `0x24` | Alloc(size): returns bump-allocated buffer, records in `alloc_map`. |
+| `0x2C`/`0x30`/`0x34` | Free/lock/unlock-style calls: no-op, HRESULT 0. |
+| `0x38` | Get linear address(handle): returns handle if in `alloc_map`, else 0. |
+| `0x108` | `get_path(buf, name, size_ptr)`: for `default.ecw` returns configured `ecw_path` as ANSI bytes; writes byte count to `size_ptr`. |
+| `0xDC` | `open(path, ..., out_handle)`: reads the host file into `self.files[fh] = [data, pos]`, writes handle to `args[3]`. Returns HRESULT; failure writes 0 handle and returns `0x80004005`. |
+| `0xE0` | `close(handle)`: removes from `self.files`. |
+| `0xEC` | `seek(handle, offset)`: sets file position. |
+| `0xE4` | `read(handle, buf, flag, count)`: copies bytes from file position, returns bytes read. Args cleanup 20. |
+
+### `IFC` — IID `0x12B38`, stream/buffer service
+
+- `0x00` QueryInterface/self, `0x04`/`0x08` refcounts.
+- `0x80`: writes `0x2000` to `args[1]` (buffer size expectation).
+- `0x84`/`0x88`: no-op HRESULT (8-byte cleanup).
+
+### `IFA` — IID `0x12A08`
+
+- `0x00` QI/self, `0x04`/`0x08` refcounts.
+- `0x24` alloc(size) → bump heap buffer. The driver loads an entire ECW bank into a single allocation (for example `0x7dc42e` bytes for `eapci8m.ecw`), so the heap is 64 MiB to accommodate the 8 MB bank plus runtime allocations.
+- `0x38` get linear address(handle) → handle (8-byte cleanup).
+- `0x68` create engine: writes `self.engine` to `args[4]`, returns HRESULT 0 (20-byte cleanup).
+- `0x2C`/`0x30`/`0x34` no-op HRESULTs.
+
+### `ENG` — IID `0x14898`
+
+- `0x00` QI/self, `0x04`/`0x08` refcounts.
+- `0x18` create stream: writes `self.stream` to `args[5]`, returns HRESULT 0 (24-byte cleanup).
+
+### `STR` — emulator-only output stream fake
+
+The synth's start/render path calls this object through the engine/stream service:
+
+- `0x00` QI returns `STR`; `0x04`/`0x08` refcounts.
+- `0x34`/`0x68`/`0x8C` no-op HRESULT, 8-byte cleanup.
+- `0x0C`/`0x14` no-op, 4-byte cleanup.
+- `0x5C`: returns `self.e.str_pos`. This is the position used by the driver to pick the output half of the synth buffer.
+
+### Fake `COS` / COS interfaces
+
+- `COS` `QI` creates a new fake object `COS_IF_<iid>` lazily and writes it to the out pointer.
+- COS method `0x54` allocates a bytes buffer via `Emu.alloc`; `0xBC` returns 0; `0x58` no-op.
+- `COS_IF_*` methods handle a couple of init calls (`0x1C` writes `0x1111` to `args[3]`; `0x18`/`0x2C` no-op).
+- These exist only to satisfy VxD boot init; if the boot path starts calling new COS methods, add handlers in `on_stub` and log args to derive semantics.
+
+## VxD interrupt (INT 0x20) shims (`on_intr`)
+
+Token at `EIP`:
+- `vxd = (token >> 16) & 0xFFFF`
+- `svc = token & 0xFFFF`
+- if `svc & 0x8000`: high-bit service; `args[0]` is return address, remaining args are service arguments, and the handler pops the return address before continuing.
+- otherwise: service is at current EIP+4, args at current ESP.
+
+Implemented service groups:
+
+| VxD | Services | Behavior |
+|---|---|---|
+| `1` (VMM-ish) | `0x00` → `0x040A`; `0x01/0x03` → 1 and EBX=1; `0x04` → 1; `0x1C` service lookup (EAX low word `0x141C` → `input_buf`, `0x1810` → `output_buf`, else `-1`); `0x1D/0x26/0x27/0x28/0x3F/0x53` → 0; `0x25` → incrementing handle; `0x4F`/`0x50`/`0xA7` → bump alloc; `0x51` → 1; `0x52` → 0; `0x6F` fills 0x40-byte struct with heap-ish fields (`0x40000`, `0x20000`, `0x10000`, `0x10000`). |
+| `0x27` | `1` → fake DDB in EAX and fake device info in EDX; `2` → 0. |
+| `0x3FF8` | `1` → `self.cos_obj`; `2` → 1. |
+| `0x33` | returns `0x13`. |
+
+Only these shims are present. If a new code path hits unimplemented service, add logging (VxD, svc, args, EAX/EDX/EBX) and implement narrowly.
+
+## Driver reverse-engineering landmarks
+
+Addresses are **linked VxD virtual addresses** (Ghidra base 0x10000, matching `BASE`).
+
+| Address | Role |
+|---|---|
+| `0x14668` | Synth class/factory GUID in data (`{12130C82-53E9-11D3-AD63-00AA004B8021}` observed at provider factory). |
+| `0x2E2E0` / vtable `0x12154` | Provider class; factory method around `0x2E360` creates synth through `FUN_00030560`. |
+| `0x30560` | Synth object factory; returns primary object with secondary interface at `+4`. |
+| `0x309F0` | Secondary interface init (`this=synth+4`, arg=1); creates engine/voice state at `[synth+0x30]`. |
+| `0x30B90` | Primary method `+0x10`; open/start, ECW loading and port creation; writes port pointer to out arg. |
+| `0x30D90` | Primary render entry (`this=synth`); writes one 1024-byte stereo block to synth output buffer. |
+| `0x51800` | Render wrapper into state `[+0xC]` stream/path; calls `0x4CAA0`. |
+| `0x4CAA0` | Voice oscillator/sample mix loop. |
+| `0x4FD40` | Output/stream buffer commit path called from render. |
+| `0x311B0` | Port interface `+0x10`; accepts one WinMM `MIM_DATA`-style dword. |
+| `0x311D0` | Port interface `+0x14`; long-message entry (not used by POC). |
+| `0x31030` | Calls `0x4EF40` for short MIDI dispatch. |
+| `0x4EF40` | MIDI status dispatch (note on/off, CC, program, pitch bend, etc.). |
+| `0x4F0F0` | Helper used by `0x4EF40` for channel/voice default handling. |
+
+Synth object field offsets observed:
+
+- `[synth+0x28]`: config block copy
+- `[synth+0x2C]`: voice count (set from `IFB+0x0C` config `+4` = 64)
+- `[synth+0x30]`: engine/voice state
+- `[synth+0x3C]`: port object
+- `[synth+0x48]`: output buffer pointer
+- `[synth+0x4C]`: half-buffer byte count (`0x400` = 1024)
+
+### ECW loading path
+
+The driver's `0x30B90` start path drives ECW loading. The emulator's `IFB+0x108` shim resolves `default.ecw` to the configured `ecw_path` (by default `driver/DEFAULT.ECW` next to the scripts). It:
+
+1. Gets the ECW path through `IFB+0x108` (`default.ecw`).
+2. Opens and seeks/reads the file through `IFB+0xDC/0xE4/0xEC`.
+3. Chooses the bank/sample path and constructs its port/synth state.
+4. Starts output by querying `IID 0x14898` and creating a stream (`ENG+0x18`), then setting up the double buffer (`buf` at `synth+0x48`).
+
+`--ecw` only changes the file returned for `default.ecw`; no MIDI bank-select semantics are implemented in the CLI.
+
+### MIDI short-message path
+
+```
+WinMM MIM_DATA param1 (little-endian: status | data1<<8 | data2<<16)
+  → CreativeSynth.send_midi(dword)
+  → FUN_000311B0(port, dword)            [port interface +0x10]
+  → FUN_00031030
+  → FUN_0004EF40                         [status dispatch]
+```
+
+`WinMidiInput` callback pushes `int(param1) & 0xFFFFFFFF` into a deque; `run_realtime`/`run_wav` drain it each audio block and call `synth.send_midi(msg)`.
+
+Long MIDI (`MIM_LONGDATA`) and SysEx are intentionally not in the POC path. `FUN_000311D0` exists at port `+0x14` if you later trace long-message structure handling.
+
+### Render path and buffer convention
+
+`CreativeSynth.render_block()`:
+
+```python
+self.e.str_pos = 0
+self.e.call(0x30D90, stack_args=(self.synth,))
+return self.e.read(self.buf + self.half_bytes, self.half_bytes)
+```
+
+The driver render routine consults the stream/position path (`0x30D90` → `0x51800` → `0x4CAA0` and `0x4FD40`) and writes one 1024-byte block. With `str_pos = 0` the observed output lands at `buf + half_bytes` (`buf + 0x400`). That is why `render_block` reads from `buf + half_bytes`. If you change the fake stream position or driver state, re-check which half is written before trusting the output.
+
+Observed after a MIDI note-on:
+
+- Nonzero PCM immediately after the first render calls.
+- C4 (note 60) produces a fundamental around 260–262 Hz plus a ~522 Hz harmonic.
+- Stereo channels were identical (mono content duplicated by driver output path).
+
+## Call-site stack cleanup / call-argument detection
+
+Stub methods are cdecl-style: the caller pushed arguments and expects the callee to return without popping them; the emulator stub must pop the arguments before returning to the caller (`ret_with` sets ESP += 4 + arg_bytes and EIP = return address).
+
+Two mechanisms:
+
+1. `Emu.call_argbytes` — explicit overrides for known call sites (lines 69–84). These are critical for boot and synth methods.
+2. `detect_call_arg_bytes(retaddr)` — reverse-disassembles up to 72 bytes before a return address with Capstone, counts `push`/`pop`/`sub esp`/`add esp`, and caches the inferred argument byte count. Used for boot-path stubs when no explicit entry exists.
+
+**Trap:** if a stub pops the wrong number of bytes, the stack systematically shifts and the driver returns into random object memory (e.g. `0x49783a`). When adding a stub or seeing unexplained jumps into data:
+
+1. Check the actual caller's pushes at the return address in `ctaud_full_dis.txt` / Capstone.
+2. Add an explicit `call_argbytes[retaddr] = bytes` override or pass exact `ab=` to `ret_with`.
+3. Re-run the shortest boot/render test and check for the return sentinel.
+
+Historical bug fixed this way: `IFB+0x1C` was auto-detected as 12 bytes of args, but the driver call site pushes only `this + handle` = 8 bytes. Explicit `ab=8` is now used in `on_stub` for `IFB+0x1C/0x20`.
+
+## Performance
+
+Observed on the development machine:
+
+- Synth initialization (boot + ECW load + start): ~0.9 s.
+- Render: ~1.06 ms per 256-frame block vs 11.61 ms real-time at 22,050 Hz (~10x headroom).
+- Realtime loop calls `stream.write(block)` with a small blocking buffer; no separate audio callback is used. If glitches appear, increase sounddevice device buffer or tune `latency`, not render speed first.
+
+## Audio/MIDI host details
+
+- `winmidi.py` uses `ctypes.WinDLL("winmm")`:
+  - `midiInGetNumDevs`, `midiInGetDevCapsW`, `midiInOpen` with `CALLBACK_FUNCTION`, `midiInStart`, `midiInStop`, `midiInReset`, `midiInClose`.
+  - Callback enqueues only `MIM_DATA`.
+- `synth_cli.py`:
+  - At import time, `_ensure_local_venv()` checks for `numpy`, `sounddevice`, `unicorn`, and `capstone`; if any are missing and `.venv\Scripts\python.exe` exists beside the script, it re-runs the script under that interpreter (on Windows via `subprocess.call` so stdout/exit codes/Ctrl+C are preserved; `os.execv` elsewhere). This prevents `ModuleNotFoundError` when run with system `python`, and also works with a `.venv` created by `uv sync`/`uv run`.
+  - `build_parser()` defines the full `--help`/`--usage` prompt with grouped options and examples; `-?` and `/?` are normalized to `--help` in `main`.
+  - Invoking `synth_cli.py` with no arguments prints the help/usage prompt and exits 0. `--run` starts playback with automatic/default device selection (needed because no-arg invocation no longer starts the synth).
+  - `select_midi_input(spec=0)`: numeric 0-based WinMM index or case-insensitive substring; default `0` (no special `loopMIDI` preference). Out-of-range errors point to `--list-devices`.
+  - `list_audio_outputs()`: filters sounddevice devices to stereo outputs (`max_output_channels >= 2`) and assigns a logical 0-based index to each; returns tuples `(logical_index, sounddevice_device_id, name, samplerate, is_system_default)`. `print_devices()` displays these 0-based indices.
+  - `select_audio_output(spec=0)`: accepts the logical 0-based index from `list_audio_outputs()` (default `0`) or a name substring, and returns `(sounddevice_device_id, name)`. Do not confuse the displayed logical index with sounddevice's raw device id.
+  - `choose_output_rate`: tries 22,050 Hz first, then 48k/44.1k/96k, then device default; if chosen rate != 22050, `LinearResampler` linearly interpolates stereo frames.
+  - `run_wav`: when using live MIDI without `--test-note`, sleeps to real-time pace (`time.monotonic` target per 256-frame block) so incoming MIDI lands in the selected recording window. Do not remove this pacing; without it a 3-second WAV render finishes in ~0.25 s and misses live MIDI entirely.
+  - Test note schedule: note-on at block 0; note-off after `hold_blocks = round(hold * 22050 / 256)` blocks.
+
+## Verification checklist
+
+Run from `swsynth_poc/` with `.venv\Scripts\python.exe`:
+
+```powershell
+# 1. Quick offline render: must be 2ch/22050Hz, nonzero peak, note decays after hold
+.venv\Scripts\python.exe synth_cli.py --wav out.wav --test-note --seconds 1.2 --note 60 --velocity 110
+
+# 2. Realtime audio default output: exit code 0
+.venv\Scripts\python.exe synth_cli.py --test-note --seconds 0.8 --note 62
+
+# 3. Forced resample path: exit code 0
+.venv\Scripts\python.exe synth_cli.py --test-note --seconds 0.8 --note 62 --samplerate 48000
+
+# 4. Device enumeration
+.venv\Scripts\python.exe synth_cli.py --list-devices
+```
+
+Live MIDI smoke test (loopMIDI):
+
+```powershell
+# Terminal 1: capture 3s of live MIDI to WAV
+.venv\Scripts\python.exe synth_cli.py --wav midi_live.wav --seconds 3 --midi "loopMIDI Port"
+
+# Terminal 2: send a note through WinMM loopMIDI output after CLI is ready
+# (Use a MIDI tool or ctypes midiOutOpen/midiOutShortMsg on loopMIDI Port)
+```
+
+A successful live capture has nonzero PCM starting after the note-on and decaying after note-off (previously observed peak ~4236, nonzero region inside the 3 s file).
+
+## Extension guidance
+
+- **Long MIDI / SysEx**: add `MIM_LONGDATA` handling in `winmidi.py`, queue buffers, and trace the driver's port `+0x14` (`FUN_000311D0`) long-data layout before invoking it. Do not guess the MIDI_HDR/BX structure.
+- **Bank selection**: currently `IFB+0x108` maps `default.ecw` to `--ecw`. Other name mappings can be added there after tracing how the driver requests bank names.
+- **New VxD versions**: hardcoded addresses and field offsets are specific to this `CTAUD9X.VXD`. For `HA10KX.VXD` or other variants, re-run the Ghidra/Unicorn landmarks and update boot addresses; don't assume compatibility.
+- **Stub failures**: add temporary logging in `on_stub` for `(typ, off, args, retaddr)` and `on_intr` for `(vxd, svc, args)`; remove temporary logs before committing. Check stack cleanup first when control-flow goes bad.
+- **Do not change driver file contents or ECW bank data.** The POC reads the bundled `driver/` files read-only into emulated memory.
