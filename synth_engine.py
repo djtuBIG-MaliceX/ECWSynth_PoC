@@ -346,7 +346,11 @@ class Emu:
                     path = name
                 else:
                     path = os.path.join(os.path.dirname(self.vxd_path), name)
-                data = path.encode("mbcs", errors="replace") + b"\0"
+                if os.name == "nt":
+                    path_bytes = path.encode("mbcs", errors="replace")
+                else:
+                    path_bytes = path.encode("utf-8", errors="replace")
+                data = path_bytes + b"\0"
                 if len(data) > 0x400:
                     data = data[:0x3FF] + b"\0"
                 self.write(buf, data)

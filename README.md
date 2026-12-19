@@ -1,28 +1,30 @@
 # Creative S/W Synth CLI POC
 
-A Windows command-line host for the Creative AudioPCI **software synthesizer** from `CTAUD9X.VXD`.
+A cross-platform command-line host for the Creative AudioPCI **software synthesizer** from `CTAUD9X.VXD`.
 
-The original VxD code runs inside an emulated x86 environment (Unicorn). The driver itself loads and parses `DEFAULT.ECW`; there is no reimplemented ECW parser in this project. MIDI input is taken from a Windows MIDI input port (for example, `loopMIDI Port`) or a Standard MIDI File, and the rendered 22,050 Hz stereo PCM is sent to a Windows audio output device and/or captured to a WAV file.
+The original VxD code runs inside an emulated x86 environment (Unicorn). The driver itself loads and parses `DEFAULT.ECW`; there is no reimplemented ECW parser in this project. MIDI input is taken from a live MIDI port—WinMM on Windows/Wine or RtMidi/ALSA/JACK on native Linux—or a Standard MIDI File. The rendered 22,050 Hz stereo PCM is sent to a sounddevice/PortAudio output device and/or captured to a WAV file.
 
 ## Requirements
 
-- Windows 10/11 x64.
+- Windows 10/11 x64, or native Linux with an ALSA sequencer/JACK MIDI source.
 - Required driver files are bundled in `driver/`:
   - `driver/CTAUD9X.VXD` — Creative AudioPCI VxD containing the ECW loader and software synth.
   - `driver/DEFAULT.ECW` — default 2 MB ECW sound bank.
   - `driver/Eapci4m.ecw` — 4 MB ECW sound bank.
   - `driver/eapci8m.ecw` — 8 MB ECW sound bank.
   The scripts default to the bundled `driver/CTAUD9X.VXD` and `driver/DEFAULT.ECW`; no external driver installation or paths are needed. Select another bank with `--ecw`, e.g. `--ecw driver\eapci8m.ecw`.
-- Python environment: a prebuilt `.venv` is included, with dependencies declared in `pyproject.toml`:
+- Python environment: dependencies are declared in `pyproject.toml`/`uv.lock`. A Windows `.venv` is included for immediate use; on Linux, let uv create/use the matching environment or recreate it with pip. The dependency list is:
   - `unicorn` — x86 emulation
   - `capstone` — call-site stack-cleanup detection for stub returns
   - `numpy` — PCM handling
-  - `sounddevice` — Windows audio output
+  - `sounddevice` — PortAudio output on Windows and Linux
   - `mido` — Standard MIDI File parsing for `--midi-file`
+  - `python-rtmidi` — live MIDI input on native Linux, installed automatically by the dependency marker `sys_platform == "linux"`
 
 Using uv (if installed, this creates/uses `.venv` from `pyproject.toml` and `uv.lock`):
 
 ```powershell
+# Windows or Linux
 uv run python synth_cli.py --run
 ```
 
@@ -33,9 +35,20 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install capstone mido numpy sounddevice unicorn
 ```
 
-`python synth_cli.py --run` also works with your system Python: if a required module is missing, the script automatically re-executes itself with the bundled `.venv\Scripts\python.exe`.
+On Linux the equivalent paths are `.venv/bin/python`, and live MIDI also needs `python-rtmidi`:
+
+```bash
+python -m venv .venv
+.venv/bin/python -m pip install capstone mido numpy sounddevice unicorn python-rtmidi
+```
+
+Debian/Ubuntu systems may also need PortAudio: `sudo apt install libportaudio2`.
+
+`python synth_cli.py --run` also works with your system Python: if a required module is missing, the script automatically re-executes itself with the local `.venv` interpreter when one exists.
 
 ## Quick start
+
+The same CLI works on Windows and native Linux. On Windows, use the bundled `.venv` or `uv run`; on Linux with uv installed, `uv run python synth_cli.py ...` creates/uses `.venv/bin/python`.
 
 From this folder:
 
@@ -111,6 +124,9 @@ CC6   = N     (pitch-bend range in semitones)
 # Explicit MIDI input and audio output (indices from --list-devices)
 .venv\Scripts\python.exe synth_cli.py --midi 0 --audio 0
 
+# Select a MIDI backend explicitly
+.venv\Scripts\python.exe synth_cli.py --run --midi-backend auto
+
 # Play a scheduled test note (no MIDI input required)
 .venv\Scripts\python.exe synth_cli.py --test-note --seconds 2 --note 60 --velocity 100 --hold 0.8
 
@@ -144,9 +160,10 @@ Press `Ctrl+C` to stop a realtime session.
 |---|---|
 | `-h`, `--help` | Print the full usage/help message with all supported arguments and examples, then exit. |
 | `--usage` | Alias for `--help` listing all supported arguments and examples. (`-?` and `/?` are also accepted.) |
-| `--list-devices` | Print currently available WinMM MIDI inputs and stereo audio outputs with 0-based indices, then exit. |
+| `--list-devices` | Print currently available MIDI inputs per backend (WinMM on Windows/Wine; RtMidi/ALSA/JACK on Linux) and stereo audio outputs with 0-based indices, then exit. |
 | `--run` | Start playback using default MIDI/audio indices (`0`) or explicit `--midi`/`--audio` values. Required when no other run option is given, because invoking `synth_cli.py` with no arguments prints the usage/help prompt. |
-| `--midi SPEC` | MIDI input device index (0-based) or name substring. Default: `0`. |
+| `--midi-backend BACKEND` | MIDI backend: `auto`, `winmm`, or `rtmidi`. Default `auto` prefers WinMM on Windows/Wine and RtMidi/ALSA/JACK on native Linux. |
+| `--midi SPEC` | MIDI input device index (0-based) or name substring within the selected backend. Default: `0`. |
 | `--audio SPEC` | Audio output device index (0-based) or name substring. Default: `0`. |
 | `--samplerate HZ` | Output sample rate. Default: 22,050 if supported, else a supported rate with linear resampling. |
 | `--vxd PATH` | Path to `CTAUD9X.VXD`. Defaults to `driver\CTAUD9X.VXD` beside this script. |
@@ -171,19 +188,19 @@ Press `Ctrl+C` to stop a realtime session.
 1. Boots `CTAUD9X.VXD` in Unicorn using minimal Win9x VxD/COS shims.
 2. Creates the driver's ECW synth object through its own factory.
 3. Calls its ECW-loading start path, letting the driver open and parse `DEFAULT.ECW` through shimmed file APIs.
-4. Sends short MIDI messages from WinMM (`MIM_DATA`) into the driver's synth port.
+4. Sends short MIDI messages from the selected live input backend (WinMM `MIM_DATA` on Windows/Wine, RtMidi/ALSA/JACK queue polling on Linux) into the driver's synth port.
 5. Calls the driver's render routine to produce 256-frame stereo 16-bit blocks at 22,050 Hz.
 6. Writes those blocks to the audio device or a WAV file.
 
-Short MIDI messages supported by the host path include notes, control changes, program changes, and pitch bend (anything delivered as a WinMM short MIDI message). RPN 0/0 (pitch-bend sensitivity) is handled by the driver itself; the host does not parse or rewrite it. The driver ignores CC91/CC93 for effects, so use `--reverb`/`--chorus` for post-effects. SysEx and long MIDI messages are not implemented in this POC.
+Short MIDI messages supported by the host path include notes, control changes, program changes, and pitch bend. RPN 0/0 (pitch-bend sensitivity) is handled by the driver itself; the host does not parse or rewrite it. The driver ignores CC91/CC93 for effects, so use `--reverb`/`--chorus` for post-effects. SysEx and long MIDI messages are not implemented in this POC.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `synth_cli.py` | Command-line interface, realtime audio, WAV capture/toggle, MIDI-file offline rendering, device selection, resampling. |
+| `synth_cli.py` | Command-line interface, realtime audio, WAV capture/toggle, MIDI-file offline rendering, device/backend selection, resampling. |
 | `synth_engine.py` | Unicorn boot sequence, VxD/COS stubs, synth object lifecycle, MIDI send and render API. |
-| `winmidi.py` | `ctypes` WinMM MIDI input wrapper and device selection. |
+| `midiio.py` | Portable live-MIDI backends: WinMM on Windows/Wine and RtMidi/ALSA/JACK on native Linux, plus backend-specific device selection. |
 | `le_image.py` | Linear Executable (LE) image loader with relocations/fixups. |
 | `driver/CTAUD9X.VXD` | Bundled Creative AudioPCI VxD used by the emulator. |
 | `driver/DEFAULT.ECW` | Bundled default ECW sound bank loaded by the driver. |
@@ -195,7 +212,7 @@ Short MIDI messages supported by the host path include notes, control changes, p
 
 If no sound is produced:
 
-1. Run `--list-devices` and confirm the 0-based MIDI input index matches the port your keyboard/DAW is sending to (or pass its name substring).
+1. Run `--list-devices` and confirm the 0-based MIDI input index matches your selected backend's list. WinMM and RtMidi can expose different indices for the same conceptual port; use `--midi-backend` if needed.
 2. Test the synth and audio output without MIDI:
    ```powershell
    .venv\Scripts\python.exe synth_cli.py --test-note --seconds 1.2 --note 60
@@ -211,9 +228,18 @@ If no sound is produced:
    ```
 5. Check driver/bank paths with `--vxd` and `--ecw`. The internal addresses and file API behavior are specific to `CTAUD9X.VXD`; bundled copies are in `driver/`.
 
+Linux notes:
+
+- Offline rendering, `--test-note`, and MIDI-file rendering use only Python/Unicorn/numpy and work without a sound card.
+- Live MIDI uses RtMidi with ALSA by default. A JACK build can also be used when the installed `python-rtmidi` package exposes it; backend probing chooses an API with available ports.
+- If ALSA reports `open /dev/snd/seq failed`, the system has no ALSA sequencer endpoint. Enable/load ALSA sequencing, use JACK/virtual MIDI, or test with `--test-note`/`--midi-file` first.
+- If `sounddevice` reports `PortAudio library not found`, install PortAudio (`libportaudio2` on Debian/Ubuntu).
+- `python-rtmidi` has manylinux wheels for some Python versions but not all. If installation builds it from source and fails, use a supported wheel Python (for example 3.10–3.12) or provide a C++ toolchain (`g++`, plus meson/ninja through pip build isolation).
+
 Known limitations:
 
-- Windows-only MIDI/audio integration.
+- Live MIDI on native Linux requires `python-rtmidi` and an ALSA sequencer/JACK port; Windows/Wine uses WinMM.
+- macOS is not part of the bundled dependency marker for `python-rtmidi`, though the offline and audio paths are otherwise portable.
 - Short MIDI only; no SysEx listener in the POC. SysEx/long messages in MIDI files are skipped with a count warning.
 - WAV captures are always native 22,050 Hz stereo, even when audio playback uses linear resampling.
 - Hardcoded `CTAUD9X.VXD` addresses/objects; not a generic VxD loader.

@@ -2,8 +2,8 @@
 """Command-line Creative S/W Synth host.
 
 Runs the original Creative AudioPCI VxD software synthesizer (ECW engine) in
-Unicorn, accepts MIDI from a Windows MIDI input port, and plays the rendered
-22.05 kHz stereo output through the default Windows audio device.
+Unicorn, accepts MIDI from WinMM on Windows/Wine or RtMidi/ALSA/JACK on native
+Linux, and plays the rendered 22.05 kHz stereo output through sounddevice/PortAudio.
 """
 
 from __future__ import annotations
@@ -21,7 +21,9 @@ def _ensure_local_venv():
     """Re-exec with the bundled venv if the current interpreter lacks deps."""
     import importlib.util
 
-    required = ("numpy", "sounddevice", "unicorn", "capstone", "mido")
+    required = ["numpy", "sounddevice", "unicorn", "capstone", "mido"]
+    if sys.platform.startswith("linux"):
+        required.append("rtmidi")
     missing = False
     for name in required:
         try:
@@ -34,8 +36,18 @@ def _ensure_local_venv():
     if not missing:
         return
     here = os.path.dirname(os.path.abspath(__file__))
-    venv_py = os.path.join(here, ".venv", "Scripts", "python.exe")
-    if not os.path.exists(venv_py):
+    candidates = []
+    if os.name == "nt":
+        candidates.append(os.path.join(here, ".venv", "Scripts", "python.exe"))
+    else:
+        candidates.extend(
+            [
+                os.path.join(here, ".venv", "bin", "python"),
+                os.path.join(here, ".venv", "bin", "python3"),
+            ]
+        )
+    venv_py = next((p for p in candidates if os.path.exists(p)), None)
+    if venv_py is None:
         return
     if os.path.normcase(os.path.abspath(sys.executable)) == os.path.normcase(os.path.abspath(venv_py)):
         return
@@ -65,7 +77,14 @@ from synth_engine import (
     DEFAULT_VXD,
     DEFAULT_ECW,
 )
-from winmidi import WinMidiInput, list_midi_inputs, select_midi_input
+from midiio import (
+    available_midi_backends,
+    list_midi_inputs,
+    midi_backend_display,
+    open_midi_input,
+    resolve_midi_backend,
+    select_midi_input,
+)
 
 
 def list_audio_outputs():
@@ -251,6 +270,39 @@ class WavLogController:
             self.stop()
 
 
+_console_cbreak_state = None
+
+
+def _enable_posix_cbreak():
+    """Put a POSIX terminal into noncanonical mode so bare W toggles logging."""
+    global _console_cbreak_state
+    if os.name == "nt" or _console_cbreak_state is not None:
+        return
+    try:
+        if not sys.stdin.isatty():
+            return
+        import atexit
+        import termios
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        new = termios.tcgetattr(fd)
+        # cbreak/no-echo, preserving output post-processing.
+        new[3] &= ~(termios.ICANON | termios.ECHO)
+        termios.tcsetattr(fd, termios.TCSANOW, new)
+
+        def restore():
+            try:
+                termios.tcsetattr(fd, termios.TCSANOW, old)
+            except Exception:
+                pass
+
+        atexit.register(restore)
+        _console_cbreak_state = old
+    except Exception:
+        pass
+
+
 def poll_console_keys():
     """Return any pending console keys without blocking."""
     if os.name == "nt":
@@ -263,6 +315,7 @@ def poll_console_keys():
             return keys
         except Exception:
             return []
+    _enable_posix_cbreak()
     keys = []
     try:
         if not sys.stdin.isatty():
@@ -323,13 +376,22 @@ def load_midi_events(path):
 
 
 def print_devices():
-    print("MIDI inputs (WinMM, 0-based index):")
-    midis = list_midi_inputs()
-    if not midis:
-        print("  (none)")
-    for i, name in enumerate(midis):
-        print(f"  {i}: {name}")
-    print()
+    backends = available_midi_backends()
+    if not backends:
+        print("MIDI inputs: no backend available")
+    for backend in backends:
+        label = midi_backend_display(backend) if backend == "rtmidi" else backend.upper()
+        print(f"MIDI inputs ({label}, 0-based index):")
+        try:
+            midis = list_midi_inputs(backend)
+        except Exception as exc:
+            print(f"  unavailable: {exc}")
+            continue
+        if not midis:
+            print("  (none)")
+        for i, name in enumerate(midis):
+            print(f"  {i}: {name}")
+        print()
     print("Audio outputs (sounddevice stereo outputs, 0-based index):")
     try:
         outs = list_audio_outputs()
@@ -359,6 +421,9 @@ Examples:
 
   synth_cli.py --midi 0 --audio 0
       Use explicit numeric MIDI and audio device indices (from --list-devices).
+
+  synth_cli.py --midi-backend rtmidi --midi "loopMIDI Port"
+      Select the RtMidi backend explicitly (native Linux default; optional elsewhere).
 
   synth_cli.py --test-note --seconds 2 --note 60 --velocity 100 --hold 0.8
       Play a scheduled test note without MIDI input.
@@ -406,10 +471,23 @@ Examples:
 
     audio = parser.add_argument_group("MIDI / audio options")
     audio.add_argument(
+        "--midi-backend",
+        default="auto",
+        choices=("auto", "winmm", "rtmidi"),
+        metavar="BACKEND",
+        help=(
+            "MIDI input backend: auto prefers WinMM on Windows/Wine and RtMidi/ALSA/JACK "
+            "on native Linux (default: auto); use --list-devices for backend-specific indices"
+        ),
+    )
+    audio.add_argument(
         "--midi",
         default=0,
         metavar="INDEX|NAME",
-        help="MIDI input device index (0-based) or name substring (default: 0; use --list-devices)",
+        help=(
+            "MIDI input device index (0-based) or name substring within the selected backend "
+            "(default: 0; use --list-devices)"
+        ),
     )
     audio.add_argument(
         "--audio",
@@ -559,11 +637,13 @@ def main(argv=None):
 
     midi_input = None
     midi_name = None
+    midi_backend = None
     try:
         if not args.test_note and not args.midi_file:
             try:
-                midi_idx, midi_name = select_midi_input(args.midi)
-                midi_input = WinMidiInput(midi_idx)
+                midi_backend = resolve_midi_backend(args.midi_backend)
+                midi_idx, midi_name = select_midi_input(args.midi, backend=midi_backend)
+                midi_input = open_midi_input(midi_backend, midi_idx)
             except Exception as exc:
                 print(f"MIDI input error: {exc}", file=sys.stderr)
                 print("Run with --help for all supported arguments.", file=sys.stderr)
@@ -613,7 +693,11 @@ def main(argv=None):
         if midi_input:
             midi_input.open()
             midi_input.start()
-            print(f"MIDI input: {midi_name}", file=sys.stderr)
+            backend_label = (
+                getattr(midi_input, "backend_name", None)
+                or midi_backend_display(midi_backend)
+            )
+            print(f"MIDI input ({backend_label}): {midi_name}", file=sys.stderr)
         if dev is not None:
             print(f"Audio output: {dev_name} @ {out_rate} Hz", file=sys.stderr)
         elif args.wav:
