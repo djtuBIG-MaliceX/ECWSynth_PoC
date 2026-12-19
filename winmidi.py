@@ -127,23 +127,23 @@ class WinMidiInput:
         return False
 
 
-def select_midi_input(spec: str | None = None) -> tuple[int, str]:
+def select_midi_input(spec: str | int | None = 0) -> tuple[int, str]:
     names = list_midi_inputs()
     if not names:
         raise RuntimeError("No Windows MIDI input devices found")
-    if spec is not None:
-        s = spec.strip()
-        if s.isdigit():
-            idx = int(s)
-            if 0 <= idx < len(names):
-                return idx, names[idx]
-            raise ValueError(f"MIDI input index {idx} out of range (0..{len(names)-1})")
-        for i, name in enumerate(names):
-            if s.lower() in name.lower():
-                return i, name
-        raise ValueError(f"No MIDI input matches {spec!r}. Available: {names}")
-    # Prefer loopMIDI when present.
+    if spec is None:
+        spec = 0
+    s = str(spec).strip()
+    if s.isdigit():
+        idx = int(s)
+        if 0 <= idx < len(names):
+            return idx, names[idx]
+        raise ValueError(
+            f"MIDI input index {idx} out of range (0..{len(names)-1}); use --list-devices"
+        )
     for i, name in enumerate(names):
-        if "loopmidi" in name.lower():
+        if s.lower() in name.lower():
             return i, name
-    return 0, names[0]
+    raise ValueError(
+        f"No MIDI input matches {spec!r}; use --list-devices to see available inputs: {names}"
+    )

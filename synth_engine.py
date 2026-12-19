@@ -30,11 +30,14 @@ BASE = 0x10000
 STACK = 0x00200000
 STACK_SIZE = 0x00020000
 SENTINEL = 0x00300000
+# The driver allocates an entire ECW bank (up to ~8.3 MB for eapci8m.ecw)
+# plus its sample/voice structures in emulated heap. Keep enough headroom for
+# large banks and relocation/helper allocations.
 HEAP_BASE = 0x00400000
-HEAP_LIMIT = 0x00C00000
-STUB_BASE = 0x00E00000
+HEAP_LIMIT = 0x04400000  # 64 MiB
+STUB_BASE = 0x04400000
 STUB_SIZE = 0x00100000
-FAKE_MISC = 0x00F00000
+FAKE_MISC = 0x04500000
 FAKE_MISC_SIZE = 0x00100000
 
 SAMPLE_RATE = 22050
@@ -42,6 +45,10 @@ CHANNELS = 2
 SAMPLE_WIDTH = 2  # int16
 FRAMES_PER_BLOCK = 256
 BLOCK_BYTES = FRAMES_PER_BLOCK * CHANNELS * SAMPLE_WIDTH  # 1024
+
+DEFAULT_DRIVER_DIR = Path(__file__).resolve().parent / "driver"
+DEFAULT_VXD = str(DEFAULT_DRIVER_DIR / "CTAUD9X.VXD")
+DEFAULT_ECW = str(DEFAULT_DRIVER_DIR / "DEFAULT.ECW")
 
 
 class Emu:
@@ -318,8 +325,6 @@ class Emu:
                 return
             if off == 0x24:
                 size = args[1]
-                if size > 0x400000:
-                    size = max(size, 0x100)
                 buf = self.alloc(max(size, 0x100))
                 self.alloc_map[buf] = size
                 self.ret_with(uc, esp, retaddr, buf, ab=12)
@@ -618,12 +623,9 @@ class Emu:
 class CreativeSynth:
     def __init__(self, vxd_path: str | None = None, ecw_path: str | None = None):
         if vxd_path is None:
-            vxd_path = r"D:\Downloads\ensoniq audiopci\DRIVERS\VXD\98SE_ME\CTAUD9X.VXD"
+            vxd_path = DEFAULT_VXD
         if ecw_path is None:
-            candidate = os.path.join(os.path.dirname(vxd_path), "DEFAULT.ECW")
-            if not os.path.exists(candidate):
-                candidate = "DEFAULT.ECW"
-            ecw_path = candidate
+            ecw_path = DEFAULT_ECW
         if not os.path.exists(vxd_path):
             raise FileNotFoundError(f"VxD not found: {vxd_path}")
         if not os.path.exists(ecw_path):
