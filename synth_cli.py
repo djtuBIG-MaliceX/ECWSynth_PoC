@@ -375,6 +375,9 @@ Examples:
 
   synth_cli.py --test-note --seconds 1.2 --samplerate 48000
       Play a test note with output resampled to 48,000 Hz.
+
+  synth_cli.py --run --reverb 2 --chorus 1
+      Enable the driver software reverb and chorus post-effects.
 """
     parser = argparse.ArgumentParser(
         prog="synth_cli.py",
@@ -486,6 +489,32 @@ Examples:
         help="Test note hold time before note-off in seconds (default: 0.8)",
     )
 
+    effects = parser.add_argument_group("Software synth effects options")
+    effects.add_argument(
+        "--reverb",
+        type=int,
+        default=0,
+        choices=(0, 1, 2, 3),
+        metavar="0-3",
+        help="Driver software reverb level: 0=off, 1..3 increasing wet level (default: 0)",
+    )
+    effects.add_argument(
+        "--chorus",
+        type=int,
+        default=0,
+        choices=(0, 1, 2, 3),
+        metavar="0-3",
+        help="Driver software chorus level: 0=off, 1=low, 2=full, 3=low (same as 1) (default: 0)",
+    )
+    effects.add_argument(
+        "--spatial",
+        type=int,
+        default=0,
+        choices=(0, 1, 2, 3),
+        metavar="0-3",
+        help="Driver stereo/spatializer mode: 0=off, 1/2=mode, 3=bypass (default: 0)",
+    )
+
     info = parser.add_argument_group("Information options")
     info.add_argument(
         "--list-devices",
@@ -543,6 +572,17 @@ def main(argv=None):
         t0 = time.monotonic()
         synth = CreativeSynth(args.vxd, ecw)
         print(f"Synth ready in {time.monotonic() - t0:.2f}s (22,050 Hz stereo int16)", file=sys.stderr)
+        synth.set_effects(
+            reverb=args.reverb,
+            chorus=args.chorus,
+            spatial=args.spatial,
+        )
+        if args.reverb or args.chorus or args.spatial:
+            fx = synth.get_effects()
+            print(
+                f"Software effects: reverb={fx['reverb']} chorus={fx['chorus']} spatial={fx['spatial']}",
+                file=sys.stderr,
+            )
 
         if args.midi_file:
             return run_midi_file(args, synth, seconds)

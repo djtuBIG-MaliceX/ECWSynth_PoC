@@ -12,20 +12,23 @@ Two layers:
    - Boots the VxD and creates the driver's synth object, loads `DEFAULT.ECW` through the driver, exposes:
      - `CreativeSynth.send_midi(mim_data_dword)`
      - `CreativeSynth.render_block() -> 1024 bytes` (256 stereo int16 frames at 22050 Hz)
+     - `CreativeSynth.set_effects(reverb=0..3, chorus=0..3, spatial=0..3)` / `get_effects()`
+     - `CreativeSynth.set_renderer_flags(raw)` (raw renderer post-effect word)
 2. **`synth_cli.py` — host application**
    - WinMM MIDI input (`winmidi.py`) or offline Standard MIDI File input (`mido`).
+   - `--reverb`, `--chorus`, `--spatial` map to the driver renderer post-effect fields.
    - Realtime sounddevice output, optional simultaneous WAV recording, and keyboard `W` toggle for auto-numbered WAV logging.
    - Offline MIDI-file-to-WAV rendering.
    - Linear resampling fallback when output device rejects 22050 Hz.
 
-The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a driver audio block of **256 frames = 1024 bytes**. The emulated render path currently renders mono-synth content identically to both channels (observed L==R), matching the driver buffer.
+The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a driver audio block of **256 frames = 1024 bytes**. With effect flags at 0 the dry output is mono content duplicated to both channels (`L == R`); enabling chorus/spatializer/reverb makes channels differ.
 
 ## Files and line landmarks
 
 | File | Key landmarks |
 |---|---|
-| `synth_engine.py` | Constants at top; `Emu` 54 (`call` 184, `detect_call_arg_bytes` 215, `on_stub` 283, `on_intr` 530); `CreativeSynth` 623 (boot in `__init__`) |
-| `synth_cli.py` | `next_output_wav_path` 163; `WavRecorder` 177; `WavLogController` 209; `poll_console_keys` 254; `load_midi_events` 299; `build_parser` 346; `main` 503; `run_midi_file` 613; `run_realtime` 664; `LinearResampler` 139 |
+| `synth_engine.py` | Constants at top; `Emu` 54 (`call` 184, `detect_call_arg_bytes` 215, `on_stub` 283, `on_intr` 530); `CreativeSynth` 623 (boot in `__init__`, `set_effects` 702, `render_block` 736) |
+| `synth_cli.py` | `next_output_wav_path` 163; `WavRecorder` 177; `WavLogController` 209; `poll_console_keys` 254; `load_midi_events` 299; `build_parser` 346; `main` 532; `run_midi_file` 653; `run_realtime` 704; `LinearResampler` 139 |
 | `winmidi.py` | WinMM bindings; `WinMidiInput` 72; `select_midi_input` 130 |
 | `le_image.py` | LE/MZ loader + relocation/fixup application (`load_le(vxd_path, BASE)`) |
 | `driver/CTAUD9X.VXD` | Bundled VxD image; default target for the emulator. |
@@ -84,6 +87,9 @@ Hooks are installed only on the sentinel and the fake stub arena (`Emu.__init__`
    - `self.state` — `[synth+0x30]`
    - `self.buf` — double-buffer pointer at `[synth+0x48]`
    - `self.half_bytes` — `[synth+0x4c]`, should be `BLOCK_BYTES == 1024`
+   - `self.renderer` — `[state+0x0C]` renderer state
+   - `self.renderer_flags_ptr` — `[renderer+0x14]`, self-pointer to `renderer+8`
+   - `self.renderer_flags` — initial raw effect flags (observed `0`)
 
 ## COM/service interface contracts implemented in `on_stub`
 
@@ -182,7 +188,15 @@ Addresses are **linked VxD virtual addresses** (Ghidra base 0x10000, matching `B
 | `0x311D0` | Port interface `+0x14`; long-message entry (not used by POC). |
 | `0x31030` | Calls `0x4EF40` for short MIDI dispatch. |
 | `0x4EF40` | MIDI status dispatch (note on/off, CC, program, pitch bend, etc.). |
+| `0x4F4F0` | CC handler; CC6 writes one byte through `[channel+0x2c5]`; CC98-101 call `0x408E0`; CC121/123 reset channel. |
+| `0x408E0` | RPN/NRPN target selection; RPN 0/0 selects `channel+0x2BA`, 0/1 `+0x2BB`, 0/2 `+0x2BC`. |
+| `0x4F690` | Pitch bend handler; scales 14-bit bend by range byte at `channel+0x2BA`. |
+| `0x407B0` / `0x40840` | Channel reset/default init; default pitch-bend range `+0x2BA` is `2`. |
 | `0x4F0F0` | Helper used by `0x4EF40` for channel/voice default handling. |
+| `0x3C390` | Renderer post-effects dispatcher; checks flags bits. |
+| `0x40AD0` | Software chorus DSP (`flags & 0x300`). |
+| `0x4E040` | Software reverb DSP (`flags & 0x30000`); wet shift depends on `(flags >> 16) & 3`. |
+| `0x40CD0` / `0x61220` | Stereo/spatializer modes (`flags & 3 == 1` / `== 2`; `3` bypass). |
 
 Synth object field offsets observed:
 
@@ -216,7 +230,31 @@ WinMM MIM_DATA param1 (little-endian: status | data1<<8 | data2<<16)
 
 `WinMidiInput` callback pushes `int(param1) & 0xFFFFFFFF` into a deque; `run_realtime` drains it each audio block and calls `synth.send_midi(msg)`. For `--midi-file`, `load_midi_events()` uses `mido` to convert channel messages to the same dword form and schedules them by frame position during offline rendering.
 
+Channel state is pointed to by `[state+0x44 + channel*4]`. Relevant channel fields:
+
+- `+0x2B8` — current program
+- `+0x2B9` — bank
+- `+0x2BA` — pitch-bend range in semitones (default `2`, set via RPN 0/0 + CC6)
+- `+0x2BB` / `+0x2BC` — RPN 0/1 / 0/2 target bytes
+- `+0x2C5` — current data-entry target pointer (CC6 writes one byte through it)
+- `+0x2CB` — computed pitch-bend offset added to voice pitch
+- `+0x2CD` — raw 14-bit bend value
+
+The driver's standard CC handler leaves CC91/CC93 stored but does not use them for effects; the renderer reads its own flag word instead. RPN 0/0 (`CC101=0`, `CC100=0`, then `CC6=N`) works natively in the driver; `CC38` (Data Entry LSB) is ignored and `CC6` is 7-bit, so `N` is `0..127` with no 24-semitone cap in the driver.
+
 Long MIDI (`MIM_LONGDATA`) and SysEx are intentionally not in the POC path. `FUN_000311D0` exists at port `+0x14` if you later trace long-message structure handling.
+
+### Software post-effects flags
+
+The renderer state is `[state+0x0C]`; its flags word is `[renderer+0x14]` (a self-pointer to `renderer+8`). `CreativeSynth` captures this pointer at boot as `renderer_flags_ptr`.
+
+| Bits | Field | Values |
+|---|---|---|
+| `0x000003` | spatial | `0` off, `1` mode 1, `2` mode 2, `3` bypass |
+| `0x000300` | chorus | `0` off, `1` low gain (`0x100`), `2` full gain (`0x200`), `3` low (`0x300` behaves as `0x100`) |
+| `0x030000` | reverb | `0` off, `1..3` increasing wet level |
+
+`CreativeSynth.set_effects(reverb, chorus, spatial)` builds `(reverb << 16) | (chorus << 8) | spatial` and writes it. The default word is `0` (dry, mono-duplicated output). CLI options `--reverb`, `--chorus`, `--spatial` call this after boot and before MIDI/render starts.
 
 ### Render path and buffer convention
 
@@ -234,7 +272,7 @@ Observed after a MIDI note-on:
 
 - Nonzero PCM immediately after the first render calls.
 - C4 (note 60) produces a fundamental around 260–262 Hz plus a ~522 Hz harmonic.
-- Stereo channels were identical (mono content duplicated by driver output path).
+- Stereo channels were identical with flags `0` (mono content duplicated by driver output path); effects make L/R differ.
 
 ## Call-site stack cleanup / call-argument detection
 

@@ -684,6 +684,46 @@ class CreativeSynth:
                 f"unexpected synth buffer: buf={self.buf:#x}, half={self.half_bytes:#x}"
             )
 
+        # Renderer post-effects flag word: state+0x0C -> renderer, renderer+8=flags.
+        # renderer+0x14 is a self-pointer to renderer+8.
+        self.renderer = e.r32(self.state + 0x0C)
+        self.renderer_flags_ptr = e.r32(self.renderer + 0x14) if self.renderer else 0
+        self.renderer_flags = e.r32(self.renderer_flags_ptr) if self.renderer_flags_ptr else 0
+
+    def set_renderer_flags(self, flags: int) -> int:
+        """Write the raw renderer post-effects flag word."""
+        if not self.renderer_flags_ptr:
+            raise RuntimeError("renderer flags pointer not initialized")
+        flags &= 0xFFFFFFFF
+        self.e.w32(self.renderer_flags_ptr, flags)
+        self.renderer_flags = flags
+        return flags
+
+    def set_effects(self, reverb: int = 0, chorus: int = 0, spatial: int = 0) -> int:
+        """Set software post-effects.
+
+        Each field is the driver's 2-bit value 0..3:
+          reverb:  0=off, 1..3 increasing wet level (flags bits 16..17)
+          chorus:  0=off, 1=low, 2=full, 3=low (same as 1) (bits 8..9)
+          spatial: 0=off, 1/2=stereo modes, 3=bypass (bits 0..1)
+        """
+        vals = {"reverb": reverb, "chorus": chorus, "spatial": spatial}
+        for name, value in vals.items():
+            if not isinstance(value, int) or not 0 <= value <= 3:
+                raise ValueError(f"{name} must be an integer 0..3")
+        flags = ((reverb & 3) << 16) | ((chorus & 3) << 8) | (spatial & 3)
+        return self.set_renderer_flags(flags)
+
+    def get_effects(self) -> dict:
+        """Return the current software post-effect field values."""
+        flags = self.e.r32(self.renderer_flags_ptr)
+        return {
+            "reverb": (flags >> 16) & 3,
+            "chorus": (flags >> 8) & 3,
+            "spatial": flags & 3,
+            "flags": flags,
+        }
+
     def _port_send(self, dword: int):
         # Port interface +0x10 (FUN_000311b0) feeds one short MIDI message to
         # the synth. WinMM MIM_DATA gives exactly this little-endian dword form.

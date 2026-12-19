@@ -68,6 +68,43 @@ Press `W` in the terminal while a real-time run is active to toggle WAV logging:
 
 Recorded WAVs are always the synth's native stereo 16-bit 22,050 Hz output, even if speakers are playing a resampled rate.
 
+## Software post-effects
+
+The driver's software synth has real post-processing DSP after the voice mix: chorus, reverb, and two stereo/spatializer modes. These are not loaded from the ECW bank and the driver does not respond to MIDI CC91/CC93 directly, so the CLI exposes the driver's renderer flags:
+
+| Option | Values | Effect |
+|---|---|---|
+| `--reverb 0-3` | `0` off; `1` low, `2` medium, `3` high | Multi-tap comb/allpass reverb with feedback |
+| `--chorus 0-3` | `0` off; `1` low gain, `2` full gain, `3` same as `1` | LFO-modulated delayed stereo chorus |
+| `--spatial 0-3` | `0` off; `1`/`2` stereo modes; `3` bypass | Stereo/spatializer modes |
+
+Examples:
+
+```powershell
+# Reverb and chorus while running live
+.venv\Scripts\python.exe synth_cli.py --run --reverb 2 --chorus 1
+
+# Offline MIDI-file render with effects
+.venv\Scripts\python.exe synth_cli.py --wav song.wav --midi-file song.mid --reverb 3 --chorus 2
+```
+
+With effects off, the driver output is dry and left/right are identical. Reverb adds a decaying tail after note-off; chorus/spatializer make left and right differ.
+
+## MIDI pitch-bend range (RPN 0/0)
+
+The driver implements standard MIDI RPN 0/0 pitch-bend sensitivity natively:
+
+```text
+CC101 = 0     (RPN MSB)
+CC100 = 0     (RPN LSB)
+CC6   = N     (pitch-bend range in semitones)
+```
+
+- Default range is `2` semitones.
+- `CC6` is a 7-bit data byte, so accepted values are `0..127`. The driver does **not** clamp to 24; values above 24 are stored and applied (extreme values can hit the synth's frequency clamp/alias).
+- Data Entry LSB (`CC38`) is ignored; range is integer semitones only.
+- The host passes these CC messages straight through, including for `--midi-file` and live MIDI input.
+
 ## Common commands
 
 ```powershell
@@ -88,6 +125,9 @@ Recorded WAVs are always the synth's native stereo 16-bit 22,050 Hz output, even
 
 # Render a Standard MIDI File offline to a WAV
 .venv\Scripts\python.exe synth_cli.py --wav song.wav --midi-file song.mid
+
+# Render with software reverb/chorus
+.venv\Scripts\python.exe synth_cli.py --wav song.wav --midi-file song.mid --reverb 3 --chorus 2
 
 # Force an output sample rate (the CLI resamples from 22,050 Hz)
 .venv\Scripts\python.exe synth_cli.py --test-note --seconds 1.2 --samplerate 48000
@@ -120,6 +160,9 @@ Press `Ctrl+C` to stop a realtime session.
 | `--velocity V` | Test note velocity (default `100`). |
 | `--hold SECONDS` | Test note hold duration before note-off (default `0.8`). |
 | `--seconds SECONDS` | Run duration. `0` means run until `Ctrl+C`; `--test-note` defaults to 2 seconds; MIDI-file mode defaults to file length plus `--tail`. |
+| `--reverb 0-3` | Software reverb level: `0` off, `1..3` increasing wet level (default `0`). |
+| `--chorus 0-3` | Software chorus level: `0` off, `1` low, `2` full, `3` same as `1` (default `0`). |
+| `--spatial 0-3` | Stereo/spatializer mode: `0` off, `1`/`2` modes, `3` bypass (default `0`). |
 
 ## How it works
 
@@ -132,7 +175,7 @@ Press `Ctrl+C` to stop a realtime session.
 5. Calls the driver's render routine to produce 256-frame stereo 16-bit blocks at 22,050 Hz.
 6. Writes those blocks to the audio device or a WAV file.
 
-Short MIDI messages supported by the host path include notes, control changes, program changes, and pitch bend (anything delivered as a WinMM short MIDI message). SysEx and long MIDI messages are not implemented in this POC.
+Short MIDI messages supported by the host path include notes, control changes, program changes, and pitch bend (anything delivered as a WinMM short MIDI message). RPN 0/0 (pitch-bend sensitivity) is handled by the driver itself; the host does not parse or rewrite it. The driver ignores CC91/CC93 for effects, so use `--reverb`/`--chorus` for post-effects. SysEx and long MIDI messages are not implemented in this POC.
 
 ## Files
 
