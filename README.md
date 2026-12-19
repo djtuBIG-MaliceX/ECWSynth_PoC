@@ -1,36 +1,40 @@
-# Creative S/W Synth CLI POC
+# ECWSynth (CLI POC for reviving the Creative S/W Synth)
 
-A cross-platform command-line host for the Creative AudioPCI **software synthesizer** from `CTAUD9X.VXD`.
+**WARNING: This is a **proof-of-concept** codebase and is not intended for serious production use.**
 
-The original VxD code runs inside an emulated x86 environment (Unicorn). The driver itself loads and parses `DEFAULT.ECW`; there is no reimplemented ECW parser in this project. MIDI input is taken from a live MIDI port—WinMM on Windows/Wine or RtMidi/ALSA/JACK on native Linux—or a Standard MIDI File. The rendered 22,050 Hz stereo PCM is sent to a sounddevice/PortAudio output device and/or captured to a WAV file.
+ECWSynth is a cross-platform command-line host for the Creative S/W Synth / Ensoniq AudioPCI 64 / SB PCI 128 **MIDI software synthesizer**. This repo exists and is intended for use without having to fire up an old Win9x virtual machine, emulator or your old box from the 90s/early 2000s.
+
+The way this works is it takes the original VxD driver code and runs inside an emulated x86 environment (Unicorn). The driver itself loads and parses `DEFAULT.ECW`; there is no reimplemented ECW parser in this project. MIDI input is taken from a live MIDI port—WinMM on Windows/Wine or RtMidi/ALSA/JACK on native Linux—or a Standard MIDI File. The rendered 22,050 Hz stereo PCM is sent to a sounddevice/PortAudio output device and/or captured to a WAV file.
 
 ## Requirements
 
-- Windows 10/11 x64, or native Linux with an ALSA sequencer/JACK MIDI source.
-- Required driver files are bundled in `driver/`:
-  - `driver/CTAUD9X.VXD` — Creative AudioPCI VxD containing the ECW loader and software synth.
-  - `driver/DEFAULT.ECW` — default 2 MB ECW sound bank.
-  - `driver/Eapci4m.ecw` — 4 MB ECW sound bank.
-  - `driver/eapci8m.ecw` — 8 MB ECW sound bank.
-  The scripts default to the bundled `driver/CTAUD9X.VXD` and `driver/DEFAULT.ECW`; no external driver installation or paths are needed. Select another bank with `--ecw`, e.g. `--ecw driver\eapci8m.ecw`.
 - Python environment: dependencies are declared in `pyproject.toml`/`uv.lock`. A Windows `.venv` is included for immediate use; on Linux, let uv create/use the matching environment or recreate it with pip. The dependency list is:
   - `unicorn` — x86 emulation
   - `capstone` — call-site stack-cleanup detection for stub returns
   - `numpy` — PCM handling
   - `sounddevice` — PortAudio output on Windows and Linux
   - `mido` — Standard MIDI File parsing for `--midi-file`
-  - `python-rtmidi` — live MIDI input on native Linux, installed automatically by the dependency marker `sys_platform == "linux"`
+  - `python-rtmidi` — live MIDI input
+- Required files to be placed in `driver/` folder:
+  - `driver/CTAUD9X.VXD` — Creative AudioPCI VxD containing the ECW loader and software synth.
+  - `driver/DEFAULT.ECW` — default 2 MB ECW sound bank.
+  - `driver/eapci4m.ecw` — (Optional) 4 MB ECW sound bank.
+  - `driver/eapci8m.ecw` — (Optional) 8 MB ECW sound bank.
+  The scripts default to the bundled `driver/CTAUD9X.VXD` and `driver/DEFAULT.ECW`; no external driver installation or paths are needed. Select another bank with `--ecw`, e.g. `--ecw driver\eapci8m.ecw`.
+- Tested with:
+  - Windows 11 x64
+  - Debian 13 Linux with an ALSA sequencer/JACK MIDI source.
 
-Using uv (if installed, this creates/uses `.venv` from `pyproject.toml` and `uv.lock`):
+Using [uv](https://github.com/astral-sh/uv) (if installed, this creates/uses `.venv` from `pyproject.toml` and `uv.lock`):
 
-```powershell
+```bash
 # Windows or Linux
 uv run python synth_cli.py --run
 ```
 
 Recreating with pip:
 
-```powershell
+```bash
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install capstone mido numpy sounddevice unicorn
 ```
@@ -53,19 +57,17 @@ The same CLI works on Windows and native Linux. On Windows, use the bundled `.ve
 From this folder:
 
 ```powershell
-cd D:\Downloads\sbpci128_unpacked\swsynth_poc
-
 # No arguments: print the full usage/help prompt
-.venv\Scripts\python.exe synth_cli.py
+uv run synth_cli.py
 
 # See all supported arguments and examples (same as no arguments)
-.venv\Scripts\python.exe synth_cli.py --help
+uv run synth_cli.py --help
 
 # See available MIDI inputs and audio outputs
-.venv\Scripts\python.exe synth_cli.py --list-devices
+uv run synth_cli.py --list-devices
 
 # Run with automatic MIDI input selection
-.venv\Scripts\python.exe synth_cli.py --run
+uv run synth_cli.py --run
 ```
 
 By default, `--midi` and `--audio` both use numeric index `0` into the currently available device lists. Run `--list-devices` to query the current 0-based MIDI input and stereo audio output lists. Name substrings are also accepted for convenience.
@@ -242,6 +244,21 @@ Known limitations:
 - macOS is not part of the bundled dependency marker for `python-rtmidi`, though the offline and audio paths are otherwise portable.
 - Short MIDI only; no SysEx listener in the POC. SysEx/long messages in MIDI files are skipped with a count warning.
 - WAV captures are always native 22,050 Hz stereo, even when audio playback uses linear resampling.
-- Hardcoded `CTAUD9X.VXD` addresses/objects; not a generic VxD loader.
+- Hardcoded `CTAUD9X.VXD` addresses/objects; not a generic VxD loader. Other driver variants are not supported (yet).
 - If the audio device rejects 22,050 Hz, output is linearly resampled rather than using a high-quality resampler.
 - The ECW bank path is wired to the bundled `driver/DEFAULT.ECW`; alternate bank loading is possible by passing `--ecw`, but bank-selection MIDI semantics are not exposed as CLI options.
+
+# AI disclosure and acknowledgements
+
+Q. This is AI slop isn't it?
+A. Yes it is, so what - it works. Use it or don't.
+
+Much of the analysis was heavily assisted with the following models and tools:
+- OpenUncensored variant of Mistral 5's NemoChonk-Nano-95B-A7B
+- DeepSeek-4.1-Flash 1214 (both local and opencode console)
+- Qwen4-35B-A3B
+- oMLX 0.8.7 running on my Mac Studio M3 Ultra 256GB on macOS Tahoe
+- oh-my-pi (omp/19.8.2)
+- REA 7.0.0
+- Ghidra 12.2
+- [SYXG100-Hybrid](https://github.com/OnjLouis/syxg100-hybrid), particularly for inspiration around the VXD shims to interface with audio/MIDI.
