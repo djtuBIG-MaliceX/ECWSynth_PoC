@@ -10,10 +10,9 @@ dependencies = [
     "numpy>=1.24",
     "sounddevice>=0.4",
     "unicorn>=2.0",
-    # Native Linux uses RtMidi/ALSA/JACK for live MIDI input. Windows/Wine
-    # keeps the built-in WinMM backend, so this marker avoids a pointless
-    # source build there.
-    "python-rtmidi>=1.5; sys_platform == 'linux'",
+    # Portable live MIDI input (WinMM on Windows, CoreMIDI on macOS,
+    # ALSA/JACK on Linux).
+    "python-rtmidi>=1.5",
 ]
 
 [tool.uv]

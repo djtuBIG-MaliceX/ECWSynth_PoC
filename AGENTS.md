@@ -1,23 +1,24 @@
 # AGENTS.md — Creative S/W Synth POC internals
 
-Purpose: run the real Creative AudioPCI VxD software synthesizer (`CTAUD9X.VXD`) in Unicorn and expose it as a MIDI-input/MIDI-file/WAV-or-realtime-output CLI. The driver itself loads and parses ECW banks. Do not add a separate ECW parser unless explicitly replacing the driver path.
+Purpose: run the real Creative AudioPCI software synthesizer from either the Win9x VxD (`CTAUD9X.VXD`) or the WDM driver (`CTAUD2K.SYS`) in Unicorn and expose it as a MIDI-input/MIDI-file/WAV-or-realtime-output CLI. The drivers themselves load and parse ECW banks. Do not add a separate ECW parser unless explicitly replacing the driver path.
 
 ## Mental model
 
 Two layers:
 
 1. **`synth_engine.py` — emulator + driver bridge**
-   - Loads `CTAUD9X.VXD` as a 32-bit LE image at `BASE=0x10000`.
-   - Provides minimal VxD interrupt, COS, memory, file, and stream shims.
-   - Boots the VxD and creates the driver's synth object, loads `DEFAULT.ECW` through the driver, exposes:
-     - `CreativeSynth.send_midi(mim_data_dword)`
-     - `CreativeSynth.send_sysex(bytes) -> bool` (GM System On/Off translated; other SysEx returns False)
-     - `CreativeSynth.send_midi_event(int|bytes)` (dispatches short dword vs SysEx bytes)
-     - `CreativeSynth.render_block() -> 1024 bytes` (256 stereo int16 frames at 22050 Hz)
-     - `CreativeSynth.set_effects(reverb=0..3, chorus=0..3, spatial=0..3)` / `get_effects()`
-     - `CreativeSynth.set_renderer_flags(raw)` (raw renderer post-effect word)
+   - `Emu` loads `CTAUD9X.VXD` as a 32-bit LE image at `BASE=0x10000` or `CTAUD2K.SYS` as a 32-bit PE image via `pe_image.py` at the same base.
+   - Provides minimal VxD interrupt, COS, memory, file, and stream shims for the VxD, and PE IAT/import stubs (kernel pool `ExAllocatePoolWithTag`/`ExFreePool`, interlocked helpers) for the WDM driver. Both drivers get the same fake IFA/IFB/IFC/ENG/STR service objects and file shims.
+   - `CreativeSynth` boots `CTAUD9X.VXD`; `CreativeWdmSynth` (subclass sharing the host-side MIDI/SysEx/effects methods) boots `CTAUD2K.SYS`. Both load `DEFAULT.ECW` through the driver and expose:
+     - `send_midi(mim_data_dword)`
+     - `send_sysex(bytes) -> bool` (GM System On/Off translated; other SysEx returns False)
+     - `send_midi_event(int|bytes)` (dispatches short dword vs SysEx bytes)
+     - `render_block() -> 1024 bytes` (256 stereo int16 frames at 22050 Hz)
+     - `set_effects(reverb=0..3, chorus=0..3, spatial=0..3)` / `get_effects()`
+     - `set_renderer_flags(raw)` (raw renderer post-effect word)
 2. **`synth_cli.py` — host application**
-   - Live MIDI input through portable backends in `midiio.py`: WinMM on Windows/Wine, RtMidi/ALSA/JACK on native Linux. Offline Standard MIDI File input uses `mido`.
+   - Live MIDI input through `midiio.py` using `python-rtmidi` on all platforms (WinMM on Windows, CoreMIDI on macOS, ALSA/JACK on Linux). Offline Standard MIDI File input uses `mido`.
+   - `--driver vxd|wdm` selects the synth engine; `--vxd`/`--wdm`/`--ecw` override the driver/bank paths.
    - `--reverb`, `--chorus`, `--spatial` map to the driver renderer post-effect fields.
    - Realtime sounddevice output, optional simultaneous WAV recording, and keyboard `W` toggle for auto-numbered WAV logging.
    - Offline MIDI-file-to-WAV rendering.
@@ -29,26 +30,28 @@ The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a 
 
 | File | Key landmarks |
 |---|---|
-| `synth_engine.py` | Constants at top; `Emu` 54 (`call`, `detect_call_arg_bytes`, `on_stub`, `on_intr`); `CreativeSynth` boot in `__init__`, `set_effects`, `send_midi`, `reset_gm`, `send_sysex`, `send_midi_event`, `render_block` |
+| `synth_engine.py` | Constants at top; `Emu` (`call`, `detect_call_arg_bytes`, `install_import_stubs`, `on_import`, `on_stub`, `on_intr`, `create_service_interfaces`); `CreativeSynth` (VxD boot in `__init__`, `_port_send`, `send_midi`, `render_block`, shared `set_effects`/`reset_gm`/`send_sysex`/`send_midi_event`); `CreativeWdmSynth` (WDM boot in `__init__`, `send_midi`, `render_block`) |
 | `synth_cli.py` | `_ensure_local_venv`; `list_audio_outputs`; `select_audio_output`; `next_output_wav_path`; `WavRecorder`; `WavLogController`; `_enable_posix_cbreak`/`poll_console_keys`; `parse_hex_bytes`; `load_midi_events`; `build_parser`; `main`; `run_midi_file`; `run_realtime`; `LinearResampler` |
-| `midiio.py` | `available_midi_backends`; `resolve_midi_backend`; WinMM backend (`WinMidiInput`, `MIDIHDR`, short + `MIM_LONGDATA`); RtMidi polling backend (`RtMidiInput`, short + SysEx); `open_midi_input`; backend-aware `list_midi_inputs`/`select_midi_input` |
+| `midiio.py` | `rtmidi_import_error`; `available_midi_backends`; `resolve_midi_backend`; polling `RtMidiInput` (short + SysEx); `open_midi_input`; `list_midi_inputs`/`select_midi_input` |
 | `le_image.py` | LE/MZ loader + relocation/fixup application (`load_le(vxd_path, BASE)`) |
-| `driver/CTAUD9X.VXD` | Bundled VxD image; default target for the emulator. |
+| `pe_image.py` | 32-bit PE image loader + import table parser (`load_pe(path, BASE)`) |
+| `driver/CTAUD9X.VXD` | Bundled VxD image; default engine (`--driver vxd`). |
+| `driver/CTAUD2K.SYS` | Bundled WDM driver image (`--driver wdm`). |
 | `driver/DEFAULT.ECW` | Bundled default 2 MB ECW bank loaded by the driver. |
 | `driver/Eapci4m.ecw` | Bundled 4 MB ECW bank; selected with `--ecw`. |
 | `driver/eapci8m.ecw` | Bundled 8 MB ECW bank; selected with `--ecw`. Requires the enlarged emulated heap. |
-| `pyproject.toml` | Project metadata/dependencies (`capstone`, `mido`, `numpy`, `sounddevice`, `unicorn`; plus marker-gated `python-rtmidi` on Linux); `[tool.uv] package = false` so uv treats it as a virtual project. |
+| `pyproject.toml` | Project metadata/dependencies (`capstone`, `mido`, `numpy`, `python-rtmidi`, `sounddevice`, `unicorn`); `[tool.uv] package = false` so uv treats it as a virtual project. |
 | `uv.lock` | uv lockfile for the dependency graph. |
 
 `synth_engine.py` defines the default asset paths relative to the script:
 `DEFAULT_DRIVER_DIR = Path(__file__).resolve().parent / "driver"`,
-`DEFAULT_VXD = .../CTAUD9X.VXD`, `DEFAULT_ECW = .../DEFAULT.ECW`. `synth_cli.py` imports those defaults, so the POC works from any current working directory as long as the `driver/` subdirectory is present. `--vxd`/`--ecw` override them independently; when omitted, both default to the files in that script-relative `driver/` directory.
+`DEFAULT_VXD = .../CTAUD9X.VXD`, `DEFAULT_WDM = .../CTAUD2K.SYS`, `DEFAULT_ECW = .../DEFAULT.ECW`. `synth_cli.py` imports those defaults, so the POC works from any current working directory as long as the `driver/` subdirectory is present. `--vxd`/`--wdm`/`--ecw` override them independently; when omitted, they default to the files in that script-relative `driver/` directory.
 
 ## Emulator memory layout
 
 | Region | Constant | Value |
 |---|---|---|
-| VxD image | `BASE` | `0x00010000` |
+| Driver image (VxD or PE) | `BASE` | `0x00010000` |
 | Stack | `STACK` / `STACK_SIZE` | `0x00200000`, `0x20000` |
 | Return sentinel | `SENTINEL` | `0x00300000` (filled with `int3`; code hook stops on execution) |
 | Heap | `HEAP_BASE`–`HEAP_LIMIT` | `0x00400000`–`0x04400000` (64 MiB, 16-byte aligned bump allocator) |
@@ -56,6 +59,8 @@ The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a 
 | Fake misc | `FAKE_MISC` | `0x04500000`, `0x100000` |
 
 Hooks are installed only on the sentinel and the fake stub arena (`Emu.__init__`). Do **not** add a full-range Python code hook; Unicorn performance would collapse. Real driver code runs natively under Unicorn.
+
+For PE drivers (`CTAUD2K.SYS`), `install_import_stubs` resolves every imported function to a `ret` stub in `STUB_BASE`, records `(dll, name)` in `import_stubs`, and patches the IAT entry at `BASE + iat_rva`. `on_stub` dispatches import stubs to `on_import`, which currently implements `ExAllocatePoolWithTag`, `ExFreePool`, and the interlocked helpers; unknown imports raise with the DLL/function name.
 
 `Emu.make_object(typ, n_methods=0x200)` allocates a fake COM object: object memory plus a vtable whose entries point at tiny `ret` stubs in `STUB_BASE`. Each stub's address is registered in `stub_map[addr] = (obj, index, typ)`. `on_stub` handles all fake interface methods. Keep stub handler stack cleanup exact (see Traps below).
 
@@ -95,6 +100,17 @@ Hooks are installed only on the sentinel and the fake stub arena (`Emu.__init__`
    - `self.renderer_flags_ptr` — `[renderer+0x14]`, self-pointer to `renderer+8`
    - `self.renderer_flags` — initial raw effect flags (observed `0`)
 
+## WDM boot sequence (`CreativeWdmSynth.__init__`)
+
+`CTAUD2K.SYS` has no named exports and is normally loaded by the WDM/portcls stack. The emulator skips `DriverEntry`/portcls and drives the synth class directly, reusing the same fake service objects as the VxD:
+
+1. `Emu(wdm_path, ecw_path, driver_format="pe")` maps `CTAUD2K.SYS` at the preferred image base `0x10000` and patches its IAT imports.
+2. Create fake `IFA`, `IFB`, `IFC`, `ENG`, `STR` objects via `e.create_service_interfaces()`.
+3. Call the primary synth factory `FUN_00037093(IFA, IFB, 0, out)` (`ret 0x10`). The constructor installs three vtables at `synth+0/+4/+8`: primary `0x14984`, secondary `0x14960`, tertiary `0x14950`. Factory then calls primary vtable `+0x18` (`FUN_0003722d`), which QIs `IFB` for `iid=0x11F98`, stores the returned `IFC` at `synth+0x14`, and calls `IFC+0x80(IFC, synth+0xb0)` (sets the `0x2000` stack-probe size later used by render).
+4. Call secondary interface method `FUN_00037421(synth+4, 1)` (vtable `0x14960+0x1C`): creates the 0x98-byte global file-service context `DAT_00047740` (holding the IFB pointer and ECW-loaded flag), creates the voice engine state at `synth+0x30` with 64 voices/16 channels, allocates the `0x800`-byte output buffer through `IFB+0x24` and zeroes it, and sets `synth+0x54 = 1`.
+5. Call primary vtable `+0x10` `FUN_00037565(synth, 0, port_out)`: checks `synth+0x54`, loads `DEFAULT.ECW` through the global context using `IFB+0x108/0xDC/0xEC/0xE4/0xE0` (the driver's own ECW parser in `FUN_00038f6b`), creates the `0x14`-byte port object at `synth+0x3C` (`FUN_00037951`), and runs its `+0x40` method (`FUN_000379ca`), which calls primary vtable `+0x1C` (`FUN_00037796`) to configure state from the ECW header, create the engine stream via `ENG+0x18`, set `synth+0x38` (stream), `synth+0x48` (buffer linear address from `IFB+0x38`), `synth+0x4C = 0x400`, and start the stream. It then QIs the port for `iid=0x11CF8` and returns it in `port_out`.
+6. `self.state = [synth+0x30]`; `self.buf = [synth+0x48]`; `self.half_bytes = [synth+0x4C] == BLOCK_BYTES`. The renderer core is `[state+0x0C]`; `core+0x14` is a self-pointer to the flags word at `core+8`, so `renderer_flags_ptr = [renderer+0x14]` matches the VxD layout.
+
 ## COM/service interface contracts implemented in `on_stub`
 
 Calling convention is cdecl-style stack args; fake methods receive `this` at `[esp+4]` and user args after that. `ret_with(..., ab=N)` advances `esp` by `4 + N` (return address + N bytes of args).
@@ -105,7 +121,7 @@ Observed/implemented methods (`off = method_index * 4`, relative to object vtabl
 
 | Offset | Behavior |
 |---|---|
-| `0x00` | `QueryInterface(iid, out)`: returns `IFC` for `0x12B38`, else `IFB`; writes pointer to `out`. |
+| `0x00` | `QueryInterface(iid, out)`: returns `IFC` for `0x12B38` (VxD) or `0x11F98` (WDM), else `IFB`; writes pointer to `out`. |
 | `0x04`/`0x08` | `AddRef`/`Release`: return 1 / 0. |
 | `0x0C` | `get_config(out)`: first call stores `config_out`; fills `out = 0`, `out+4 = 64` (voice count used as `[synth+0x2c]`). Subsequent calls with same out receive no overwrites because the driver reuses the block. |
 | `0x14` | Writes 0 to `out` (`args[1]`). |
@@ -175,7 +191,34 @@ Only these shims are present. If a new code path hits unimplemented service, add
 
 ## Driver reverse-engineering landmarks
 
-Addresses are **linked VxD virtual addresses** (Ghidra base 0x10000, matching `BASE`).
+Addresses are **linked driver virtual addresses** (Ghidra base 0x10000, matching `BASE`).
+
+### WDM (`CTAUD2K.SYS`)
+
+`CTAUD2K.SYS` (PE32, image base `0x10000`) contains the same ECW synth/effects engine as `CTAUD9X.VXD` behind a WDM/COM-style object. Verified equal PCM output for the same bank/MIDI/effects. Named landmarks (all `FUN_000xxxxx` in Ghidra 12.2):
+
+| Address | Role |
+|---|---|
+| `0x37093` | Primary synth factory `(IFA, IFB, reserved, out)`, `ret 0x10`; allocates 0xb4-byte object. |
+| `0x370ee` | Synth constructor: vtables `0x14984` (primary), `0x14960` (secondary at `+4`), `0x14950` (tertiary at `+8`); stores IFA at `+0xC`, IFB at `+0x10`; default voice count `0x2C`, flag `+0xAC=1`. |
+| `0x3722d` | Primary `+0x18`: QI IFB for `iid 0x11F98` -> `synth+0x14`, call `IFC+0x80(synth+0xB0)`. |
+| `0x37421` | Secondary `+0x1C`: init state/buffer/global file context; call with `(synth+4, 1)`. |
+| `0x37565` | Primary `+0x10`: ECW load + port creation/start; call with `(synth, 0, port_out)`. |
+| `0x37796` | Primary `+0x1C`: configure state from ECW header, create/start stream, allocate `0x800` buffer, set `buf`/`half_bytes`. |
+| `0x37922` | Primary `+0x24`: short MIDI dword dispatcher; call with `(synth, dword)`. Locks via IFB/IFC then calls `FUN_00037e72(state, dword)`. |
+| `0x376fa` | Primary `+0x28`: render one block; reads stream position via `STR+0x5C`, chooses `buf`/`buf+0x400`, calls `FUN_000388d4(state, dest)`. |
+| `0x37e72` | MIDI status dispatcher (notes, CC, program, aftertouch, pitch bend); channel array at `state+0x44`, channel fields `+0x2B8` program, `+0x2BA` bend range, `+0x2CC` pressure, `+0x2CE` bend offset. |
+| `0x388d4` | Render engine: voice loop + destination pointer into `core+0xC`, calls effects dispatcher `FUN_0003acb0(core+0x10)`. |
+| `0x3acb0` | Effects dispatcher; flags word at `[core+0x14]` = `core+8`. Chorus `flags & 0x300`, reverb `flags & 0x30000`, spatial `flags & 3`; same bit layout as VxD. |
+| `0x37951` / `0x379da` | Port object constructor / QueryInterface (accepts IIDs `0x118B8`, `0x11CF8`). |
+| `0x38f6b` / `0x395c0` | WDM ECW parser / file read helper using the shared IFB `0xEC` seek and `0xE4` read method offsets. |
+| `0x14950` / `0x14960` / `0x14984` | Synth vtables in `.text` read-only data; port vtable at `0x149BC`. |
+
+WDM synth object fields: `+0x0C` IFA, `+0x10` IFB, `+0x14` IFC from IFB QI, `+0x2C` voice count (64 after init), `+0x30` engine/voice state, `+0x34` engine/stream factory (`IFA+0x68` + QI `0x11CC8`), `+0x38` stream object, `+0x3C` port object, `+0x40` buffer object, `+0x44` buffer allocation handle, `+0x48` buffer linear address, `+0x4C` half bytes (`0x400`), `+0x54` initialized flag. State fields: `+0x0C` renderer core, `+0x44` 16 channel pointers, `+0x10` voice array, `+0x8` voice count. Renderer core fields: `+8` effects flags, `+0xC` destination pointer, `+0x14` pointer to `+8`, `+0x18`/`+0x1C`/`+0x20`/`+0x24`/`+0x28` internal DSP work buffers.
+
+Kernel imports used on the synth path: `ntoskrnl.exe!ExAllocatePoolWithTag` (called from `FUN_00015ae0`) and `ExFreePool` (from `FUN_00015b3a`); other imports are not reached in the direct-synth boot path.
+
+### VxD (`CTAUD9X.VXD`)
 
 | Address | Role |
 |---|---|
@@ -319,19 +362,18 @@ Observed on the development machine:
 
 ## Audio/MIDI host details
 
-- `midiio.py` exposes the same live-input API across platforms:
-  - WinMM backend is created only when `os.name == "nt"` and uses `ctypes.WinDLL("winmm")`:
-    - `midiInGetNumDevs`, `midiInGetDevCapsW`, `midiInOpen` with `CALLBACK_FUNCTION`, `midiInStart`, `midiInStop`, `midiInReset`, `midiInClose`, plus `midiInPrepareHeader`/`midiInAddBuffer`/`midiInUnprepareHeader`.
-    - `WinMidiInput` posts one 64 KiB `MIDIHDR` (`SYSEX_BUFFER_SIZE`) and requeues it on `MIM_LONGDATA`/`MIM_LONGERROR`; callback enqueues short `MIM_DATA` dwords and SysEx `bytes`.
-    - **Shutdown trap:** set `_stopping = True` before `midiInStop`/`midiInReset`. `midiInReset` returns the pending long buffer via the callback; requeueing inside that callback deadlocks. Also ignore zero-length long callbacks; never fall back to copying the full 64 KiB buffer when `dwBytesRecorded == 0`.
-  - RtMidi backend lazily imports optional `python-rtmidi`; it opens a named input client, keeps SysEx enabled (`ignore_types(sysex=False, timing=True, active_sense=True)`), and drains queued events without callbacks so ordering stays deterministic with the render loop. `drain()` returns int short-message dwords and `bytes` for SysEx.
-  - `default_midi_backend()` prefers WinMM on Windows/Wine and RtMidi elsewhere; CLI selection is `--midi-backend auto|winmm|rtmidi`.
+- `midiio.py` uses `python-rtmidi` as the only live-input backend on all platforms (WinMM on Windows, CoreMIDI on macOS, ALSA/JACK on Linux). There is no WinMM ctypes backend anymore.
+  - Import failure is captured in `_rtmidi_import_error` and surfaced by `rtmidi_import_error()` / `--list-devices` instead of silently showing "no backend".
+  - `_rtmidi_inputs()` probes every compiled RtMidi API, deletes clients for APIs with no ports, and returns the first API with input ports. `RtMidiInput` opens a named client, keeps SysEx enabled (`ignore_types(sysex=False, timing=True, active_sense=True)`), and drains queued events without callbacks so ordering stays deterministic with the render loop. `drain()` returns int short-message dwords and `bytes` for SysEx.
+  - `default_midi_backend()` returns `rtmidi` when importable; CLI `--midi-backend auto|rtmidi` accepts only `auto`/`rtmidi` (`winmm` raises a removal hint).
+  - `python-rtmidi` 1.5.8 has prebuilt wheels only for Python 3.10–3.12; on Python 3.13+ it builds from source and requires a C++ toolchain (plus ALSA/JACK headers on Linux). Missing build prerequisites were the likely cause of reported "no RtMIDI backend" on Linux; the new import diagnostic makes this explicit.
 - `synth_cli.py`:
-  - At import time, `_ensure_local_venv()` checks for `numpy`, `sounddevice`, `unicorn`, `capstone`, and `mido` (plus `rtmidi` on Linux); if any are missing and the adjacent `.venv` has a matching platform interpreter (`.venv\Scripts\python.exe` on Windows, `.venv/bin/python*` elsewhere), it re-runs the script under that interpreter (on Windows via `subprocess.call` so stdout/exit codes/Ctrl+C are preserved; `os.execv` elsewhere). This prevents `ModuleNotFoundError` when run with system `python`, and also works with a `.venv` created by uv.
+  - At import time, `_ensure_local_venv()` checks for `numpy`, `sounddevice`, `unicorn`, `capstone`, `mido`, and `rtmidi` on all platforms; if any are missing and the adjacent `.venv` has a matching platform interpreter (`.venv\Scripts\python.exe` on Windows, `.venv/bin/python*` elsewhere), it re-runs the script under that interpreter (on Windows via `subprocess.call` so stdout/exit codes/Ctrl+C are preserved; `os.execv` elsewhere). This prevents `ModuleNotFoundError` when run with system `python`, and also works with a `.venv` created by uv.
   - `build_parser()` defines the full `--help`/`--usage` prompt with grouped options and examples; `-?` and `/?` are normalized to `--help` in `main`. `--sysex HEX` is repeatable and sends startup SysEx via `parse_hex_bytes()`.
   - Invoking `synth_cli.py` with no arguments prints the help/usage prompt and exits 0. `--run` starts playback with automatic/default device selection (needed because no-arg invocation no longer starts the synth).
-  - MIDI backend selection uses `resolve_midi_backend()` and `open_midi_input()`. `--midi-backend auto|winmm|rtmidi` defaults to `auto`; on Windows/Wine that prefers WinMM, elsewhere RtMidi.
-  - `select_midi_input(spec=0, backend="auto")`: numeric 0-based index or case-insensitive substring within the selected backend; default `0`. WinMM and RtMidi indices are independent. Out-of-range errors point to `--list-devices`.
+  - MIDI backend selection uses `resolve_midi_backend()` and `open_midi_input()`. `--midi-backend auto|rtmidi` defaults to `auto`; both select `rtmidi`.
+  - `select_midi_input(spec=0, backend="auto")`: numeric 0-based index or case-insensitive substring within the RtMidi input list; default `0`. Out-of-range errors point to `--list-devices`.
+  - Driver selection: `--driver vxd|wdm` defaults to `vxd`; `--vxd PATH` and `--wdm PATH` override paths; `--ecw PATH` overrides the bank. `main()` instantiates `CreativeSynth` or `CreativeWdmSynth` accordingly.
   - `list_audio_outputs()`: filters sounddevice devices to stereo outputs (`max_output_channels >= 2`) and assigns a logical 0-based index to each; returns tuples `(logical_index, sounddevice_device_id, name, samplerate, is_system_default)`. `print_devices()` displays these 0-based indices.
   - `select_audio_output(spec=0)`: accepts the logical 0-based index from `list_audio_outputs()` (default `0`) or a name substring, and returns `(sounddevice_device_id, name)`. Do not confuse the displayed logical index with sounddevice's raw device id.
   - `choose_output_rate`: tries 22,050 Hz first, then 48k/44.1k/96k, then device default; if chosen rate != 22050, `LinearResampler` linearly interpolates stereo frames.
@@ -346,19 +388,25 @@ Observed on the development machine:
 
 | Environment | Live MIDI input | Audio output | Notes |
 |---|---|---|---|
-| Windows native or Wine Python | WinMM via `midiio.py` | sounddevice/PortAudio | Default `--midi-backend auto` chooses WinMM. Bundled `.venv` uses `.venv\Scripts\python.exe`. |
-| Native Linux | `python-rtmidi` via ALSA/JACK backend, marker-gated in `pyproject.toml` | sounddevice/PortAudio | Offline/test-note/WAV paths do not need a sound card. Debian may need `libportaudio2`; ALSA sequencer endpoints must expose MIDI ports. |
-| Offline only (`--wav`, `--midi-file`, `--test-note --no-audio`) | none required unless live capture is requested | may be disabled with `--no-audio` | Portable Python/Unicorn/numpy path on both platforms. |
+| Windows native or Wine Python | `python-rtmidi` (WinMM API) | sounddevice/PortAudio | Bundled `.venv` uses `.venv\Scripts\python.exe`. `python-rtmidi` 1.5.8 has wheels through Python 3.12; newer Python builds from source (MSVC). |
+| macOS | `python-rtmidi` (CoreMIDI API) | sounddevice/PortAudio | `python-rtmidi` is an unconditional dependency; pip/uv install CoreMIDI wheels for Python 3.10–3.12 or build from source. |
+| Native Linux | `python-rtmidi` (ALSA/JACK API) | sounddevice/PortAudio | Offline/test-note/WAV paths do not need a sound card. Debian may need `libportaudio2`, `libasound2-dev`, `libjack-jackd2-dev` when building from source; ALSA sequencer endpoints must expose MIDI ports. |
+| Offline only (`--wav`, `--midi-file`, `--test-note --no-audio`) | none required unless live capture is requested | may be disabled with `--no-audio` | Portable Python/Unicorn/numpy path on all platforms; works for both `--driver vxd` and `--driver wdm`. |
 
 Observed WSL Debian 13 caveats/evidence: `sounddevice` required system PortAudio (`libportaudio2`), and this environment exposed no `/dev/snd/seq`, so plain RtMidi enumeration failed. Offline rendering succeeded natively. After installing `jackd2`/JACK headers and rebuilding `python-rtmidi` so its compiled APIs were ALSA+JACK, a virtual JACK output feeding `--midi-backend rtmidi` produced a valid live capture (`RtMidiOut Client:ECW Feeder`, 2 s, nonzero PCM). On a standard Linux desktop use ALSA sequencer ports or JACK; WSL needs one of those endpoints.
 
 ## Verification checklist
 
-Windows run from `swsynth_poc/` with `.venv\Scripts\python.exe`; Linux can use `uv run python synth_cli.py ...` or `.venv/bin/python`.
+Windows run from `swsynth_poc/` with `.venv\Scripts\python.exe`; Linux/macOS can use `uv run python synth_cli.py ...` or `.venv/bin/python`.
+
+WDM parity check: for the same ECW bank, MIDI input, and effect flags, `CreativeWdmSynth` should produce byte-identical blocks to `CreativeSynth` (verified on the bundled `CTAUD2K.SYS` for 20 blocks of note C4 with reverb/chorus/spatial enabled).
 
 ```powershell
 # 1. Quick offline render: must be 2ch/22050Hz, nonzero peak, note decays after hold
 .venv\Scripts\python.exe synth_cli.py --wav out.wav --test-note --seconds 1.2 --note 60 --velocity 110 --no-audio
+
+# 1b. Same using the WDM driver engine (must match VxD PCM)
+.venv\Scripts\python.exe synth_cli.py --driver wdm --wav out_wdm.wav --test-note --seconds 1.2 --note 60 --velocity 110 --no-audio
 
 # 2. Realtime audio default output: exit code 0
 .venv\Scripts\python.exe synth_cli.py --test-note --seconds 0.8 --note 62
@@ -366,7 +414,7 @@ Windows run from `swsynth_poc/` with `.venv\Scripts\python.exe`; Linux can use `
 # 3. Forced resample path: exit code 0
 .venv\Scripts\python.exe synth_cli.py --test-note --seconds 0.8 --note 62 --samplerate 48000
 
-# 4. Device enumeration per backend
+# 4. Device enumeration (python-rtmidi + audio outputs)
 .venv\Scripts\python.exe synth_cli.py --list-devices
 
 # 5. Offline MIDI-file render (requires a .mid file; duration = file length + tail)
@@ -386,17 +434,19 @@ Live MIDI smoke test (loopMIDI on Windows):
 # Terminal 1: capture 3s of live MIDI to WAV (add --no-audio for capture-only)
 .venv\Scripts\python.exe synth_cli.py --wav midi_live.wav --seconds 3 --midi 4 --no-audio
 
-# Terminal 2: send a note through WinMM loopMIDI output after CLI is ready
-# (Use a MIDI tool or ctypes midiOutOpen/midiOutShortMsg on loopMIDI Port)
+# Terminal 2: send a note through a MIDI output/loopback port after CLI is ready
+# (Use any MIDI tool, e.g. mido's python-rtmidi output backend)
 ```
 
 A successful live capture has nonzero PCM starting after the note-on and decaying after note-off (previously observed peak ~4236, nonzero region inside the 3 s file). For the keyboard toggle path, run `synth_cli.py --run` in a real console and press `W`; the auto file appears in the current working directory (`ecwsynth_output_YYYYMMDD_N.wav`) and is finalized when `W` is pressed again or Ctrl+C is sent. On POSIX terminals cbreak mode makes the bare `W` sufficient without Enter.
 
 ## Extension guidance
 
-- **Arbitrary SysEx**: live SysEx capture (`WinMM MIM_LONGDATA`, RtMidi SysEx) and offline SysEx are implemented, but CTAUD9X's synth engine has no SysEx dispatcher (`FUN_4EF40` only handles short channel messages). General SysEx cannot be rendered without a host-side semantic implementation like `reset_gm()`; do not claim SysEx bytes are passed intact to the driver. If adding another host-side SysEx interpreter, validate `F0..F7` and implement semantics with supported short messages. The WinMM long-buffer shutdown/requeue trap above applies when changing capture code.
-- **Backend/device indexing**: WinMM and RtMidi enumerate different port sets, so `--midi 0` is backend-specific. Keep `print_devices()` labels per backend and avoid assuming that the same numeric index names the same source on Windows and Linux.
-- **Bank selection**: currently `IFB+0x108` maps `default.ecw` to `--ecw`. Other name mappings can be added there after tracing how the driver requests bank names.
-- **New VxD versions**: hardcoded addresses and field offsets are specific to this `CTAUD9X.VXD`. For `HA10KX.VXD` or other variants, re-run the Ghidra/Unicorn landmarks and update boot addresses; don't assume compatibility.
+- **Arbitrary SysEx**: live SysEx capture (RtMidi SysEx events) and offline SysEx are implemented, but neither driver synth engine has a SysEx dispatcher (`CTAUD9X` `FUN_4EF40` and `CTAUD2K` `FUN_00037e72` only handle short channel messages). General SysEx cannot be rendered without a host-side semantic implementation like `reset_gm()`; do not claim SysEx bytes are passed intact to the driver. If adding another host-side SysEx interpreter, validate `F0..F7` and implement semantics with supported short messages.
+- **Backend/device indexing**: `python-rtmidi` exposes one native API per platform (WinMM, CoreMIDI, ALSA/JACK), but port indices still depend on the OS MIDI stack. Use `--list-devices`; `--midi 0` means the first port in that list.
+- **Bank selection**: currently `IFB+0x108` maps `default.ecw` to `--ecw` in both drivers. Other name mappings can be added there after tracing how the driver requests bank names.
+- **New VxD/WDM versions**: hardcoded addresses and field offsets are specific to the bundled `CTAUD9X.VXD` and `CTAUD2K.SYS`. For other driver variants, re-run the Ghidra/Unicorn landmarks and update boot addresses; don't assume compatibility.
+- **RtMidi import failures**: on Python versions without a `python-rtmidi` wheel, installation builds from source. A missing compiler/headers leaves `rtmidi` unimportable; `midiio.rtmidi_import_error()` and `--list-devices` report the actual error. Keep that diagnostic; don't hide import errors behind a generic "no backend" message.
 - **Stub failures**: add temporary logging in `on_stub` for `(typ, off, args, retaddr)` and `on_intr` for `(vxd, svc, args)`; remove temporary logs before committing. Check stack cleanup first when control-flow goes bad.
 - **Do not change driver file contents or ECW bank data.** The POC reads the bundled `driver/` files read-only into emulated memory.
+- **WinMM ctypes removal**: live MIDI now goes only through `python-rtmidi` on all platforms; do not reintroduce a WinMM backend or platform-specific dependency marker.

@@ -4,7 +4,7 @@
 
 ECWSynth is a cross-platform command-line host for the Creative S/W Synth / Ensoniq AudioPCI 64 / SB PCI 128 **MIDI software synthesizer**. This repo exists and is intended for use without having to fire up an old Win9x virtual machine, emulator or your old box from the 90s/early 2000s.
 
-The way this works is it takes the original VxD driver code and runs inside an emulated x86 environment (Unicorn). The driver itself loads and parses `DEFAULT.ECW`; there is no reimplemented ECW parser in this project. MIDI input is taken from a live MIDI port—WinMM on Windows/Wine or RtMidi/ALSA/JACK on native Linux—or a Standard MIDI File. The rendered 22,050 Hz stereo PCM is sent to a sounddevice/PortAudio output device and/or captured to a WAV file.
+The way this works is it takes the original Creative driver code and runs inside an emulated x86 environment (Unicorn). Both the Win9x VxD (`CTAUD9X.VXD`, default) and the WDM driver (`CTAUD2K.SYS`, selectable with `--driver wdm`) contain the ECW sample-bank loader and software synthesizer; either driver loads and parses `DEFAULT.ECW` itself. There is no reimplemented ECW parser in this project. MIDI input is taken from a live MIDI port through `python-rtmidi` (WinMM on Windows, CoreMIDI on macOS, ALSA/JACK on Linux) or a Standard MIDI File. The rendered 22,050 Hz stereo PCM is sent to a sounddevice/PortAudio output device and/or captured to a WAV file.
 
 ## Requirements
 
@@ -17,10 +17,11 @@ The way this works is it takes the original VxD driver code and runs inside an e
   - `python-rtmidi` — live MIDI input
 - Required files to be placed in `driver/` folder:
   - `driver/CTAUD9X.VXD` — Creative AudioPCI VxD containing the ECW loader and software synth.
+  - `driver/CTAUD2K.SYS` — Creative WDM audio driver containing the equivalent ECW loader/software synth (`--driver wdm`).
   - `driver/DEFAULT.ECW` — default 2 MB ECW sound bank.
   - `driver/eapci4m.ecw` — (Optional) 4 MB ECW sound bank.
   - `driver/eapci8m.ecw` — (Optional) 8 MB ECW sound bank.
-  The scripts default to `driver/CTAUD9X.VXD` and `driver/DEFAULT.ECW`; no external driver installation or paths are needed. Select another bank with `--ecw`, e.g. `--ecw driver\eapci8m.ecw`.
+  The scripts default to `driver/CTAUD9X.VXD` (or `driver/CTAUD2K.SYS` with `--driver wdm`) and `driver/DEFAULT.ECW`; no external driver installation or paths are needed. Select another bank with `--ecw`, e.g. `--ecw driver\eapci8m.ecw`.
 - Tested with:
   - Windows 11 x64
   - Debian 13 Linux with an ALSA sequencer/JACK MIDI source.
@@ -36,17 +37,17 @@ Recreating with pip:
 
 ```bash
 python -m venv .venv
-.venv\Scripts\python.exe -m pip install capstone mido numpy sounddevice unicorn
+.venv\Scripts\python.exe -m pip install capstone mido numpy sounddevice unicorn python-rtmidi
 ```
 
-On Linux the equivalent paths are `.venv/bin/python`, and live MIDI also needs `python-rtmidi`:
+On Linux/macOS the equivalent paths are `.venv/bin/python`:
 
 ```bash
 python -m venv .venv
 .venv/bin/python -m pip install capstone mido numpy sounddevice unicorn python-rtmidi
 ```
 
-Debian/Ubuntu systems may also need PortAudio: `sudo apt install libportaudio2`.
+Debian/Ubuntu systems may also need PortAudio and ALSA/JACK development headers if `python-rtmidi` must build from source: `sudo apt install libportaudio2 libasound2-dev libjack-jackd2-dev`.
 
 `python synth_cli.py --run` also works with your system Python: if a required module is missing, the script automatically re-executes itself with the local `.venv` interpreter when one exists.
 
@@ -122,7 +123,7 @@ CC6   = N     (pitch-bend range in semitones)
 
 ## SysEx and GM Reset
 
-The CLI accepts SysEx from live MIDI inputs (WinMM `MIM_LONGDATA` on Windows/Wine, RtMidi SysEx events on Linux) and from Standard MIDI Files. `CTAUD9X.VXD`'s synth engine only dispatches short MIDI channel messages, so general SysEx cannot be rendered by the driver directly. The host handles General MIDI reset SysEx:
+The CLI accepts SysEx from live MIDI inputs (RtMidi SysEx events on Windows, macOS, and Linux) and from Standard MIDI Files. Neither `CTAUD9X.VXD` nor `CTAUD2K.SYS` has a SysEx dispatcher, so general SysEx cannot be rendered by the drivers directly. The host handles General MIDI reset SysEx:
 
 ```text
 F0 7E 7F 09 01 F7   (GM System On / GM reset)
@@ -130,7 +131,7 @@ F0 7E 7F 09 03 F7   (GM2 System On)
 F0 7E 7F 09 02 F7   (GM System Off)
 ```
 
-When one of these arrives, `CreativeSynth.send_sysex()` translates it into driver-supported short messages: all sound off / all notes off, reset controllers, GM channel defaults (volume `100`, pan center `64`, expression `127`, modulation/breath/pedals off), pitch-bend center, Bank 0 / Program 0, and pitch-bend range `2` semitones for every channel.
+When one of these arrives, `send_sysex()` translates it into driver-supported short messages: all sound off / all notes off, reset controllers, GM channel defaults (volume `100`, pan center `64`, expression `127`, modulation/breath/pedals off), pitch-bend center, Bank 0 / Program 0, and pitch-bend range `2` semitones for every channel.
 
 To transmit SysEx explicitly from the CLI at startup:
 
@@ -138,7 +139,7 @@ To transmit SysEx explicitly from the CLI at startup:
 python synth_cli.py --run --sysex "F0 7E 7F 09 01 F7"
 ```
 
-Other SysEx messages are accepted by the input layers and passed to `send_sysex()`, but are not implemented by the CTAUD9X engine; the CLI reports an unhandled-SysEx note instead of silently pretending they rendered. MIDI-file SysEx messages are included in the event timeline (not skipped).
+Other SysEx messages are accepted by the input layers and passed to `send_sysex()`, but are not implemented by the driver synth engines; the CLI reports an unhandled-SysEx note instead of silently pretending they rendered. MIDI-file SysEx messages are included in the event timeline (not skipped).
 
 ## Common commands
 
@@ -175,6 +176,9 @@ Other SysEx messages are accepted by the input layers and passed to `send_sysex(
 
 # Point at different driver/bank files
 .venv\Scripts\python.exe synth_cli.py --vxd "D:\path\CTAUD9X.VXD" --ecw "D:\path\DEFAULT.ECW"
+
+# Use the WDM driver engine instead of the VxD
+.venv\Scripts\python.exe synth_cli.py --driver wdm --wav wdm_out.wav --test-note --seconds 1.2 --no-audio
 ```
 
 Press `Ctrl+C` to stop a realtime session.
@@ -185,14 +189,16 @@ Press `Ctrl+C` to stop a realtime session.
 |---|---|
 | `-h`, `--help` | Print the full usage/help message with all supported arguments and examples, then exit. |
 | `--usage` | Alias for `--help` listing all supported arguments and examples. (`-?` and `/?` are also accepted.) |
-| `--list-devices` | Print currently available MIDI inputs per backend (WinMM on Windows/Wine; RtMidi/ALSA/JACK on Linux) and stereo audio outputs with 0-based indices, then exit. |
+| `--list-devices` | Print currently available MIDI inputs (`python-rtmidi`: WinMM on Windows, CoreMIDI on macOS, ALSA/JACK on Linux) and stereo audio outputs with 0-based indices, then exit. |
 | `--run` | Start playback using default MIDI/audio indices (`0`) or explicit `--midi`/`--audio` values. Required when no other run option is given, because invoking `synth_cli.py` with no arguments prints the usage/help prompt. |
-| `--midi-backend BACKEND` | MIDI backend: `auto`, `winmm`, or `rtmidi`. Default `auto` prefers WinMM on Windows/Wine and RtMidi/ALSA/JACK on native Linux. |
+| `--midi-backend BACKEND` | MIDI backend: `auto` or `rtmidi`. `python-rtmidi` is the only backend on all platforms; `auto` and `rtmidi` are equivalent. |
 | `--midi SPEC` | MIDI input device index (0-based) or name substring within the selected backend. Default: `0`. |
 | `--sysex HEX` | Transmit a SysEx message at startup (hex bytes including `F0`/`F7`; repeatable). GM System On/Off is translated to driver messages. |
 | `--audio SPEC` | Audio output device index (0-based) or name substring. Default: `0`. |
 | `--samplerate HZ` | Output sample rate. Default: 22,050 if supported, else a supported rate with linear resampling. |
-| `--vxd PATH` | Path to `CTAUD9X.VXD`. Defaults to `driver\CTAUD9X.VXD` beside this script. |
+| `--driver vxd|wdm` | Synth driver engine: `vxd` (`CTAUD9X.VXD`, default) or `wdm` (`CTAUD2K.SYS`). |
+| `--vxd PATH` | Path to `CTAUD9X.VXD` for `--driver vxd`. Defaults to `driver\CTAUD9X.VXD` beside this script. |
+| `--wdm PATH` | Path to `CTAUD2K.SYS` for `--driver wdm`. Defaults to `driver\CTAUD2K.SYS` beside this script. |
 | `--ecw PATH` | Path to the ECW bank. Defaults to `driver\DEFAULT.ECW` beside this script. |
 | `--wav PATH` | Record to WAV while running. Live runs also play audio when available and continue until `Ctrl+C` unless `--seconds` is set. With `--midi-file`, renders offline. |
 | `--no-audio` | Do not open an audio output device. Useful with `--wav` for live capture or offline rendering. |
@@ -209,26 +215,30 @@ Press `Ctrl+C` to stop a realtime session.
 
 ## How it works
 
-`CTAUD9X.VXD` contains the ECW sample-bank loader and software synthesizer implementation. `CTSYN.DRV` is the small MME wrapper around that VxD. This POC drives the VxD's synth object directly:
+`CTAUD9X.VXD` contains the ECW sample-bank loader and software synthesizer implementation; `CTSYN.DRV` is the small MME wrapper around that VxD. The WDM driver `CTAUD2K.SYS` contains the same synthesizer implementation behind a 32-bit WDM/COM-style object. This POC drives either driver's synth object directly:
 
-1. Boots `CTAUD9X.VXD` in Unicorn using minimal Win9x VxD/COS shims.
-2. Creates the driver's ECW synth object through its own factory.
-3. Calls its ECW-loading start path, letting the driver open and parse `DEFAULT.ECW` through shimmed file APIs.
-4. Sends short MIDI messages from the selected live input backend (WinMM `MIM_DATA` on Windows/Wine, RtMidi/ALSA/JACK queue polling on Linux) into the driver's synth port. SysEx messages are accepted as `MIM_LONGDATA` / RtMidi SysEx events; GM reset is translated into driver short messages.
+1. Boots `CTAUD9X.VXD` in Unicorn using minimal Win9x VxD/COS shims, or maps `CTAUD2K.SYS` as a PE image and stubs its kernel pool imports (`ExAllocatePoolWithTag`/`ExFreePool`).
+2. Creates the driver's ECW synth object through its own factory (`0x30560` in the VxD, `0x37093` in the WDM driver) using fake IFA/IFB/IFC/ENG/STR service interfaces.
+3. Initializes the synth state and calls its ECW-loading start path, letting the driver open and parse `DEFAULT.ECW` through the same shimmed file APIs.
+4. Sends short MIDI messages from the selected live `python-rtmidi` input port into the driver's synth dispatcher. SysEx messages are accepted from RtMidi; GM reset is translated into driver short messages.
 5. Calls the driver's render routine to produce 256-frame stereo 16-bit blocks at 22,050 Hz.
 6. Writes those blocks to the audio device or a WAV file.
 
-Short MIDI messages supported by the host path include notes, control changes, program changes, and pitch bend. RPN 0/0 (pitch-bend sensitivity) is handled by the driver itself; the host does not parse or rewrite it. The driver ignores CC91/CC93 for effects, so use `--reverb`/`--chorus` for post-effects. GM reset SysEx is supported via host-side translation; arbitrary SysEx is not handled by the CTAUD9X synth engine.
+For the same ECW bank, MIDI input, and effect flags, the VxD and WDM engines produce identical PCM output in verification runs.
+
+Short MIDI messages supported by the host path include notes, control changes, program changes, and pitch bend. RPN 0/0 (pitch-bend sensitivity) is handled by the driver itself; the host does not parse or rewrite it. The drivers ignore CC91/CC93 for effects, so use `--reverb`/`--chorus` for post-effects. GM reset SysEx is supported via host-side translation; arbitrary SysEx is not handled by the driver synth engines.
 
 ## Files
 
 | File | Purpose |
 |---|---|
 | `synth_cli.py` | Command-line interface, realtime audio, WAV capture/toggle, MIDI-file offline rendering, device/backend selection, resampling. |
-| `synth_engine.py` | Unicorn boot sequence, VxD/COS stubs, synth object lifecycle, MIDI send and render API. |
-| `midiio.py` | Portable live-MIDI backends: WinMM on Windows/Wine and RtMidi/ALSA/JACK on native Linux, plus backend-specific device selection. |
+| `synth_engine.py` | Unicorn boot sequences, VxD/COS and WDM service stubs, `CreativeSynth`/`CreativeWdmSynth` lifecycle, MIDI send and render API. |
+| `midiio.py` | Portable live-MIDI input through `python-rtmidi` (WinMM/CoreMIDI/ALSA/JACK). |
 | `le_image.py` | Linear Executable (LE) image loader with relocations/fixups. |
+| `pe_image.py` | Minimal 32-bit PE image/import loader used for `CTAUD2K.SYS`. |
 | `driver/CTAUD9X.VXD` | Creative AudioPCI VxD used by the emulator. |
+| `driver/CTAUD2K.SYS` | Creative WDM driver used with `--driver wdm`. |
 | `driver/DEFAULT.ECW` | Default ECW sound bank loaded by the driver. |
 | `pyproject.toml` | Project metadata and Python dependencies for uv/pip environments. |
 | `uv.lock` | Locked dependency versions generated by uv. |
@@ -238,7 +248,7 @@ Short MIDI messages supported by the host path include notes, control changes, p
 
 If no sound is produced:
 
-1. Run `--list-devices` and confirm the 0-based MIDI input index matches your selected backend's list. WinMM and RtMidi can expose different indices for the same conceptual port; use `--midi-backend` if needed.
+1. Run `--list-devices` and confirm the 0-based MIDI input index matches the RtMidi device list. If python-rtmidi failed to import, the listing prints the import error; on Linux, install a C++ toolchain and ALSA/JACK development headers if your Python version has no prebuilt wheel.
 2. Test the synth and audio output without MIDI:
    ```powershell
    .venv\Scripts\python.exe synth_cli.py --test-note --seconds 1.2 --note 60
@@ -252,7 +262,7 @@ If no sound is produced:
    ```powershell
    .venv\Scripts\python.exe synth_cli.py --wav out.wav --midi-file song.mid --no-audio
    ```
-5. Check driver/bank paths with `--vxd` and `--ecw`. The internal addresses and file API behavior are currently specific to `CTAUD9X.VXD`.
+5. Check driver/bank paths with `--vxd`/`--wdm` and `--ecw`. The internal addresses and file API behavior are currently specific to `CTAUD9X.VXD` and `CTAUD2K.SYS`. Try `--driver wdm` to compare against the VxD engine.
 
 Linux notes:
 
@@ -260,17 +270,18 @@ Linux notes:
 - Live MIDI uses RtMidi with ALSA by default. A JACK build can also be used when the installed `python-rtmidi` package exposes it; backend probing chooses an API with available ports.
 - If ALSA reports `open /dev/snd/seq failed`, the system has no ALSA sequencer endpoint. Enable/load ALSA sequencing, use JACK/virtual MIDI, or test with `--test-note`/`--midi-file` first.
 - If `sounddevice` reports `PortAudio library not found`, install PortAudio (`libportaudio2` on Debian/Ubuntu).
-- `python-rtmidi` has manylinux wheels for some Python versions but not all. If installation builds it from source and fails, use a supported wheel Python (for example 3.10–3.12) or provide a C++ toolchain (`g++`, plus meson/ninja through pip build isolation).
+- `python-rtmidi` has prebuilt wheels for Python 3.10–3.12; on newer Python versions (including 3.13/3.14) it is built from source. If that build fails, `--list-devices` shows the import error. Install `libasound2-dev` (and optionally `libjack-jackd2-dev`) plus a C++ toolchain on Linux, or use a Python version with a wheel.
+- On Windows, the same diagnostic appears if `python-rtmidi` has no wheel for your Python version and no C++ build tools are installed.
 
 Known limitations:
 
-- Live MIDI on native Linux requires `python-rtmidi` and an ALSA sequencer/JACK port; Windows/Wine uses WinMM.
-- macOS is not part of the bundled dependency marker for `python-rtmidi`, though the offline and audio paths are otherwise portable.
-- General SysEx is not handled by the CTAUD9X synth engine (its MIDI dispatcher only accepts short channel messages). GM System On/Off reset is translated to driver messages; other SysEx is reported as unhandled. WinMM `MIM_LONGDATA` and RtMidi SysEx capture are implemented.
+- Live MIDI requires `python-rtmidi` and a working native MIDI endpoint (WinMM on Windows, CoreMIDI on macOS, ALSA sequencer/JACK on Linux).
+- General SysEx is not handled by either driver's synth engine (their MIDI dispatchers only accept short channel messages). GM System On/Off reset is translated to driver messages; other SysEx is reported as unhandled. RtMidi SysEx capture is implemented.
 - WAV captures are always native 22,050 Hz stereo, even when audio playback uses linear resampling.
-- Hardcoded `CTAUD9X.VXD` addresses/objects; not a generic VxD loader. Other driver variants are not supported (yet).
+- Hardcoded `CTAUD9X.VXD` and `CTAUD2K.SYS` addresses/objects; not a generic VxD/WDM loader. Other driver variants are not supported (yet).
 - If the audio device rejects 22,050 Hz, output is linearly resampled rather than using a high-quality resampler.
 - The ECW bank path is wired to the bundled `driver/DEFAULT.ECW`; alternate bank loading is possible by passing `--ecw`, but bank-selection MIDI semantics are not exposed as CLI options.
+- The WDM driver path uses internal function addresses specific to the bundled `CTAUD2K.SYS`; a different WDM build requires re-mapping those landmarks.
 
 ## AI disclosure and acknowledgements
 

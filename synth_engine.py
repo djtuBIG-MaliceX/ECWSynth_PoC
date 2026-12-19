@@ -25,6 +25,7 @@ from unicorn.x86_const import *
 import capstone
 
 from le_image import load_le
+from pe_image import load_pe
 
 BASE = 0x10000
 STACK = 0x00200000
@@ -48,14 +49,32 @@ BLOCK_BYTES = FRAMES_PER_BLOCK * CHANNELS * SAMPLE_WIDTH  # 1024
 
 DEFAULT_DRIVER_DIR = Path(__file__).resolve().parent / "driver"
 DEFAULT_VXD = str(DEFAULT_DRIVER_DIR / "CTAUD9X.VXD")
+DEFAULT_WDM = str(DEFAULT_DRIVER_DIR / "CTAUD2K.SYS")
 DEFAULT_ECW = str(DEFAULT_DRIVER_DIR / "DEFAULT.ECW")
 
 
 class Emu:
-    def __init__(self, vxd_path: str, ecw_path: str):
-        self.vxd_path = vxd_path
+    def __init__(self, driver_path: str, ecw_path: str, driver_format: str | None = None):
+        self.driver_path = driver_path
         self.ecw_path = os.path.abspath(ecw_path)
-        objects, image, _pf, _rf = load_le(vxd_path, BASE)
+        imports = []
+        if driver_format is None:
+            with open(driver_path, "rb") as f:
+                head = f.read(0x40)
+                if len(head) < 0x40:
+                    raise ValueError("driver file too small")
+                pe_off = struct.unpack_from("<I", head, 0x3C)[0]
+                f.seek(pe_off)
+                ident = f.read(2)
+            driver_format = "le" if ident == b"LE" else "pe" if ident == b"PE" else None
+            if driver_format is None:
+                raise ValueError(f"unrecognized driver format: {driver_path}")
+        if driver_format == "pe":
+            image, imports = load_pe(driver_path, BASE)
+        elif driver_format == "le":
+            _objects, image, _pf, _rf = load_le(driver_path, BASE)
+        else:
+            raise ValueError(f"unknown driver format {driver_format!r}")
         self.image = bytes(image)
         self.uc = Uc(UC_ARCH_X86, UC_MODE_32)
         self.uc.mem_map(BASE, (len(image) + 0xFFF) & ~0xFFF)
@@ -101,6 +120,7 @@ class Emu:
         self.files = {}
         self.next_fh = 0x5000
         self.alloc_map = {}
+        self.import_stubs = {}
 
         self.uc.hook_add(UC_HOOK_INTR, self.on_intr)
         self.uc.hook_add(UC_HOOK_MEM_INVALID, self.on_invalid)
@@ -109,6 +129,8 @@ class Emu:
         self.uc.hook_add(UC_HOOK_CODE, self.on_code, None, SENTINEL, SENTINEL + 0xFFF)
         self.uc.hook_add(UC_HOOK_CODE, self.on_code, None, STUB_BASE, STUB_BASE + STUB_SIZE - 1)
         self.setup_fakes()
+        if imports:
+            self.install_import_stubs(imports)
 
     def _map_range(self, addr, size):
         a = addr & ~0xFFF
@@ -159,6 +181,60 @@ class Emu:
         self.write(addr, b"\xc3\x90\x90\x90")
         self.stub_map[addr] = (obj, idx, typ)
         return addr
+
+    def create_service_interfaces(self):
+        self.ifaceA, _, _ = self.make_object("IFA", 0x200)
+        self.ifaceB, _, _ = self.make_object("IFB", 0x200)
+        self.ifaceC, _, _ = self.make_object("IFC", 0x200)
+        self.engine, _, _ = self.make_object("ENG", 0x200)
+        self.stream, _, _ = self.make_object("STR", 0x200)
+        return self.ifaceA, self.ifaceB, self.ifaceC, self.engine, self.stream
+
+    def install_import_stubs(self, imports):
+        for dll, name, iat_rva in imports:
+            addr = self.stub_next
+            self.stub_next += 4
+            if self.stub_next >= STUB_BASE + STUB_SIZE:
+                raise RuntimeError("stub arena exhausted")
+            self.write(addr, b"\xc3\x90\x90\x90")
+            self.import_stubs[addr] = (dll, name)
+            self.w32(BASE + iat_rva, addr)
+
+    def on_import(self, uc, address):
+        dll, name = self.import_stubs[address]
+        esp = uc.reg_read(UC_X86_REG_ESP)
+        retaddr = self.r32(esp)
+        args = [self.r32(esp + 4 + 4 * i) for i in range(4)]
+        if name == "ExAllocatePoolWithTag":
+            size = args[1]
+            buf = self.alloc(max(size, 0x10))
+            self.alloc_map[buf] = size
+            self.ret_with(uc, esp, retaddr, buf, ab=12)
+            return
+        if name == "ExFreePool":
+            self.ret_with(uc, esp, retaddr, 0, ab=4)
+            return
+        if name == "InterlockedIncrement":
+            ptr = args[0]
+            value = (self.r32(ptr) + 1) & 0xFFFFFFFF
+            self.w32(ptr, value)
+            self.ret_with(uc, esp, retaddr, value, ab=4)
+            return
+        if name == "InterlockedDecrement":
+            ptr = args[0]
+            value = (self.r32(ptr) - 1) & 0xFFFFFFFF
+            self.w32(ptr, value)
+            self.ret_with(uc, esp, retaddr, value, ab=4)
+            return
+        if name == "InterlockedExchange":
+            ptr, value = args[0], args[1]
+            old = self.r32(ptr)
+            self.w32(ptr, value)
+            self.ret_with(uc, esp, retaddr, old, ab=8)
+            return
+        raise RuntimeError(
+            f"unhandled driver import {dll}!{name} args={[hex(a) for a in args]} ret={retaddr:#x}"
+        )
 
     def make_object(self, typ, n_methods=0x200):
         obj = self.alloc(0x100)
@@ -281,6 +357,9 @@ class Emu:
         uc.reg_write(UC_X86_REG_EIP, retaddr)
 
     def on_stub(self, uc, address, size):
+        if address in self.import_stubs:
+            self.on_import(uc, address)
+            return
         if address not in self.stub_map:
             raise RuntimeError(f"execution reached unknown stub {address:#x}")
         obj, idx, typ = self.stub_map[address]
@@ -295,7 +374,7 @@ class Emu:
             if off == 0:  # QueryInterface
                 iid = args[1]
                 out = args[2]
-                target = self.ifaceC if iid == 0x12B38 else self.ifaceB
+                target = self.ifaceC if iid in (0x12B38, 0x11F98) else self.ifaceB
                 if out:
                     self.w32(out, target)
                 self.ret_with(uc, esp, retaddr, 0, ab=12)
@@ -345,7 +424,7 @@ class Emu:
                 elif os.path.isabs(name):
                     path = name
                 else:
-                    path = os.path.join(os.path.dirname(self.vxd_path), name)
+                    path = os.path.join(os.path.dirname(self.driver_path), name)
                 if os.name == "nt":
                     path_bytes = path.encode("mbcs", errors="replace")
                 else:
@@ -647,14 +726,13 @@ class CreativeSynth:
         e.call(0x5D530, ecx=main)
         self.main = main
 
-        self.ifaceA, _, _ = e.make_object("IFA", 0x200)
-        self.ifaceB, _, _ = e.make_object("IFB", 0x200)
-        self.ifaceC, _, _ = e.make_object("IFC", 0x200)
-        self.engine, _, _ = e.make_object("ENG", 0x200)
-        self.stream, _, _ = e.make_object("STR", 0x200)
-        e.ifaceA, e.ifaceB, e.ifaceC, e.engine, e.stream = (
-            self.ifaceA, self.ifaceB, self.ifaceC, self.engine, self.stream
-        )
+        (
+            self.ifaceA,
+            self.ifaceB,
+            self.ifaceC,
+            self.engine,
+            self.stream,
+        ) = e.create_service_interfaces()
 
         out = e.alloc(4)
         e.w32(out, 0)
@@ -817,6 +895,89 @@ class CreativeSynth:
         """Render one 256-frame 16-bit stereo block (1024 bytes, 22050 Hz)."""
         self.e.str_pos = 0  # selects base + half_bytes as destination
         self.e.call(0x30D90, stack_args=(self.synth,), timeout=2_000_000)
+        return self.e.read(self.buf + self.half_bytes, self.half_bytes)
+
+
+class CreativeWdmSynth(CreativeSynth):
+    """Drive the Creative WDM driver (CTAUD2K.SYS) ECW software synth.
+
+    CTAUD2K.SYS is a 32-bit WDM kernel driver that contains the same ECW
+    software synthesizer engine behind a COM-style synth object. Like the VxD
+    path, it is instantiated directly with fake OS service interfaces and
+    loads the ECW bank through its own bundled parser.
+    """
+
+    def __init__(self, wdm_path: str | None = None, ecw_path: str | None = None):
+        if wdm_path is None:
+            wdm_path = DEFAULT_WDM
+        if ecw_path is None:
+            ecw_path = DEFAULT_ECW
+        if not os.path.exists(wdm_path):
+            raise FileNotFoundError(f"WDM driver not found: {wdm_path}")
+        if not os.path.exists(ecw_path):
+            raise FileNotFoundError(f"ECW bank not found: {ecw_path}")
+
+        self.e = Emu(wdm_path, ecw_path, driver_format="pe")
+        e = self.e
+        (
+            self.ifaceA,
+            self.ifaceB,
+            self.ifaceC,
+            self.engine,
+            self.stream,
+        ) = e.create_service_interfaces()
+
+        # FUN_37093(IFA, IFB, reserved, out): primary synth factory.
+        out = e.alloc(4)
+        e.w32(out, 0)
+        hr = e.call(0x37093, stack_args=(self.ifaceA, self.ifaceB, 0, out))
+        synth = e.r32(out)
+        if hr & 0x80000000 or not synth:
+            raise RuntimeError(f"WDM synth object creation failed: hr={hr:#x}")
+        self.synth = synth
+
+        # Secondary interface +0x1C (FUN_37421) creates the voice engine state,
+        # the 0x800-byte output buffer, and the per-synth file-service context.
+        hr = e.call(0x37421, stack_args=(synth + 4, 1))
+        if hr & 0x80000000 or not e.r32(synth + 0x30) or not e.r32(synth + 0x54):
+            raise RuntimeError(f"WDM synth state init failed: hr={hr:#x}")
+
+        # Primary +0x10 (FUN_37565) loads DEFAULT.ECW through the driver's own
+        # parser, creates the port object, and starts the render stream.
+        port_out = e.alloc(4)
+        e.w32(port_out, 0)
+        hr = e.call(0x37565, stack_args=(synth, 0, port_out), timeout=100_000_000)
+        port = e.r32(port_out)
+        if hr & 0x80000000 or not port:
+            raise RuntimeError(f"WDM synth start/ECW load failed: hr={hr:#x}")
+
+        self.port = port
+        self.state = e.r32(synth + 0x30)
+        self.buf = e.r32(synth + 0x48)
+        self.half_bytes = e.r32(synth + 0x4C)
+        if not self.buf or self.half_bytes != BLOCK_BYTES:
+            raise RuntimeError(
+                f"unexpected WDM synth buffer: buf={self.buf:#x}, half={self.half_bytes:#x}"
+            )
+
+        # state+0x0C points at the renderer core object; core+0x14 is a
+        # self-pointer to the flags word at core+8 (same layout as the VxD).
+        self.renderer = e.r32(self.state + 0x0C)
+        self.renderer_flags_ptr = e.r32(self.renderer + 0x14) if self.renderer else 0
+        self.renderer_flags = e.r32(self.renderer_flags_ptr) if self.renderer_flags_ptr else 0
+
+    def send_midi(self, dword: int):
+        """Queue/send a raw MIM_DATA dword through primary method +0x24."""
+        self.e.call(
+            0x37922,
+            stack_args=(self.synth, dword & 0xFFFFFFFF),
+            timeout=2_000_000,
+        )
+
+    def render_block(self) -> bytes:
+        """Render one 256-frame 16-bit stereo block (1024 bytes, 22050 Hz)."""
+        self.e.str_pos = 0  # selects base + half_bytes as destination
+        self.e.call(0x376FA, stack_args=(self.synth,), timeout=2_000_000)
         return self.e.read(self.buf + self.half_bytes, self.half_bytes)
 
 

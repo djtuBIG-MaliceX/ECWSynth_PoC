@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Command-line Creative S/W Synth host.
 
-Runs the original Creative AudioPCI VxD software synthesizer (ECW engine) in
-Unicorn, accepts MIDI from WinMM on Windows/Wine or RtMidi/ALSA/JACK on native
-Linux, and plays the rendered 22.05 kHz stereo output through sounddevice/PortAudio.
+Runs the original Creative AudioPCI software synthesizer ECW engine in Unicorn
+(CTAUD9X.VXD or the WDM CTAUD2K.SYS equivalent), accepts MIDI through
+python-rtmidi (WinMM, CoreMIDI, ALSA/JACK), and plays the rendered 22.05 kHz
+stereo output through sounddevice/PortAudio.
 """
 
 from __future__ import annotations
@@ -21,9 +22,7 @@ def _ensure_local_venv():
     """Re-exec with the bundled venv if the current interpreter lacks deps."""
     import importlib.util
 
-    required = ["numpy", "sounddevice", "unicorn", "capstone", "mido"]
-    if sys.platform.startswith("linux"):
-        required.append("rtmidi")
+    required = ["numpy", "sounddevice", "unicorn", "capstone", "mido", "rtmidi"]
     missing = False
     for name in required:
         try:
@@ -72,9 +71,11 @@ import numpy as np
 
 from synth_engine import (
     CreativeSynth,
+    CreativeWdmSynth,
     SAMPLE_RATE,
     CHANNELS,
     DEFAULT_VXD,
+    DEFAULT_WDM,
     DEFAULT_ECW,
 )
 from midiio import (
@@ -83,6 +84,7 @@ from midiio import (
     midi_backend_display,
     open_midi_input,
     resolve_midi_backend,
+    rtmidi_import_error,
     select_midi_input,
 )
 
@@ -415,14 +417,19 @@ def load_midi_events(path):
 def print_devices():
     backends = available_midi_backends()
     if not backends:
-        print("MIDI inputs: no backend available")
+        print("MIDI inputs: no RtMidi backend available")
+        err = rtmidi_import_error()
+        if err:
+            print(f"  python-rtmidi import failed: {err}")
+        print("  Install with 'uv sync' or 'pip install python-rtmidi'")
     for backend in backends:
-        label = midi_backend_display(backend) if backend == "rtmidi" else backend.upper()
+        label = midi_backend_display(backend)
         print(f"MIDI inputs ({label}, 0-based index):")
         try:
             midis = list_midi_inputs(backend)
         except Exception as exc:
             print(f"  unavailable: {exc}")
+            print()
             continue
         if not midis:
             print("  (none)")
@@ -460,7 +467,10 @@ Examples:
       Use explicit numeric MIDI and audio device indices (from --list-devices).
 
   synth_cli.py --midi-backend rtmidi --midi "loopMIDI Port"
-      Select the RtMidi backend explicitly (native Linux default; optional elsewhere).
+      Select the RtMidi backend explicitly (all platforms use python-rtmidi).
+
+  synth_cli.py --driver wdm --test-note --seconds 1.2 --no-audio --wav wdm.wav
+      Use the WDM driver engine (CTAUD2K.SYS) instead of CTAUD9X.VXD.
 
   synth_cli.py --test-note --seconds 2 --note 60 --velocity 100 --hold 0.8
       Play a scheduled test note without MIDI input.
@@ -488,19 +498,32 @@ Examples:
         prog="synth_cli.py",
         usage="python synth_cli.py [options]",
         description=(
-            "Creative S/W Synth CLI host. Runs CTAUD9X.VXD in Unicorn, loads "
-            "DEFAULT.ECW through the driver's own loader, accepts MIDI input, "
-            "and plays 22,050 Hz stereo output or writes a WAV file."
+            "Creative S/W Synth CLI host. Runs CTAUD9X.VXD (or the WDM "
+            "CTAUD2K.SYS driver with --driver wdm) in Unicorn, loads DEFAULT.ECW "
+            "through the driver's own loader, accepts MIDI input, and plays "
+            "22,050 Hz stereo output or writes a WAV file."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=epilog,
     )
     driver = parser.add_argument_group("Driver / bank options")
     driver.add_argument(
+        "--driver",
+        default="vxd",
+        choices=("vxd", "wdm"),
+        help="Synth driver engine to run: vxd (CTAUD9X.VXD, default) or wdm (CTAUD2K.SYS)",
+    )
+    driver.add_argument(
         "--vxd",
         default=DEFAULT_VXD,
         metavar="PATH",
-        help=f"Path to CTAUD9X.VXD (default: {DEFAULT_VXD})",
+        help=f"Path to CTAUD9X.VXD when --driver vxd (default: {DEFAULT_VXD})",
+    )
+    driver.add_argument(
+        "--wdm",
+        default=DEFAULT_WDM,
+        metavar="PATH",
+        help=f"Path to CTAUD2K.SYS when --driver wdm (default: {DEFAULT_WDM})",
     )
     driver.add_argument(
         "--ecw",
@@ -513,11 +536,11 @@ Examples:
     audio.add_argument(
         "--midi-backend",
         default="auto",
-        choices=("auto", "winmm", "rtmidi"),
+        choices=("auto", "rtmidi"),
         metavar="BACKEND",
         help=(
-            "MIDI input backend: auto prefers WinMM on Windows/Wine and RtMidi/ALSA/JACK "
-            "on native Linux (default: auto); use --list-devices for backend-specific indices"
+            "MIDI input backend: python-rtmidi is the only backend (WinMM, CoreMIDI, "
+            "ALSA/JACK); auto and rtmidi are equivalent (default: auto)"
         ),
     )
     audio.add_argument(
@@ -698,9 +721,17 @@ def main(argv=None):
                 print(f"MIDI input error: {exc}", file=sys.stderr)
                 print("Run with --help for all supported arguments.", file=sys.stderr)
                 return 2
-        print(f"Loading CTAUD9X.VXD and ECW bank...", file=sys.stderr)
+        if args.driver == "wdm":
+            driver_label = os.path.basename(args.wdm) or "CTAUD2K.SYS"
+            synth_cls = CreativeWdmSynth
+            driver_path = args.wdm
+        else:
+            driver_label = os.path.basename(args.vxd) or "CTAUD9X.VXD"
+            synth_cls = CreativeSynth
+            driver_path = args.vxd
+        print(f"Loading {driver_label} and ECW bank...", file=sys.stderr)
         t0 = time.monotonic()
-        synth = CreativeSynth(args.vxd, ecw)
+        synth = synth_cls(driver_path, ecw)
         print(f"Synth ready in {time.monotonic() - t0:.2f}s (22,050 Hz stereo int16)", file=sys.stderr)
         synth.set_effects(
             reverb=args.reverb,
@@ -723,7 +754,7 @@ def main(argv=None):
                 return 2
             if not handled:
                 print(
-                    f"Note: SysEx {sysex.hex(' ')} not supported by CTAUD9X synth; "
+                    f"Note: SysEx {sysex.hex(' ')} not supported by the driver synth; "
                     "GM System On/Off reset is translated.",
                     file=sys.stderr,
                 )
@@ -845,7 +876,7 @@ def run_midi_file(args, synth, seconds: float):
         )
     if unhandled_sysex:
         print(
-            f"Note: {unhandled_sysex} SysEx message(s) not supported by CTAUD9X synth; "
+            f"Note: {unhandled_sysex} SysEx message(s) not supported by the driver synth; "
             "GM System On/Off reset is translated.",
             file=sys.stderr,
         )
@@ -931,7 +962,7 @@ def run_realtime(
                 for msg in midi_input.drain():
                     if not synth.send_midi_event(msg) and not sysex_warned:
                         print(
-                            "Note: SysEx message not supported by CTAUD9X synth; "
+                            "Note: SysEx message not supported by the driver synth; "
                             "GM System On/Off reset is translated.",
                             file=sys.stderr,
                         )
