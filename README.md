@@ -250,7 +250,8 @@ Known limitations:
 
 # AI disclosure and acknowledgements
 
-Q. This is AI slop isn't it?
+**Q. This is AI slop isn't it?**
+
 A. Yes it is, so what - it works. Use it or don't.
 
 Much of the analysis was heavily assisted with the following models and tools:
