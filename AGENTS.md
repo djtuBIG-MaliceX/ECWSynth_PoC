@@ -11,6 +11,8 @@ Two layers:
    - Provides minimal VxD interrupt, COS, memory, file, and stream shims.
    - Boots the VxD and creates the driver's synth object, loads `DEFAULT.ECW` through the driver, exposes:
      - `CreativeSynth.send_midi(mim_data_dword)`
+     - `CreativeSynth.send_sysex(bytes) -> bool` (GM System On/Off translated; other SysEx returns False)
+     - `CreativeSynth.send_midi_event(int|bytes)` (dispatches short dword vs SysEx bytes)
      - `CreativeSynth.render_block() -> 1024 bytes` (256 stereo int16 frames at 22050 Hz)
      - `CreativeSynth.set_effects(reverb=0..3, chorus=0..3, spatial=0..3)` / `get_effects()`
      - `CreativeSynth.set_renderer_flags(raw)` (raw renderer post-effect word)
@@ -27,9 +29,9 @@ The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a 
 
 | File | Key landmarks |
 |---|---|
-| `synth_engine.py` | Constants at top; `Emu` 54 (`call` 184, `detect_call_arg_bytes` 215, `on_stub` 283, `on_intr` 534); `CreativeSynth` 627 (boot in `__init__`, `set_effects` 706, `render_block` 740) |
-| `synth_cli.py` | `_ensure_local_venv`; `list_audio_outputs`; `select_audio_output`; `next_output_wav_path`; `WavRecorder`; `WavLogController`; `_enable_posix_cbreak`/`poll_console_keys`; `load_midi_events`; `build_parser`; `main`; `run_midi_file`; `run_realtime`; `LinearResampler` |
-| `midiio.py` | `available_midi_backends`; `resolve_midi_backend`; WinMM backend (`WinMidiInput`); RtMidi polling backend (`RtMidiInput`); `open_midi_input`; backend-aware `list_midi_inputs`/`select_midi_input` |
+| `synth_engine.py` | Constants at top; `Emu` 54 (`call`, `detect_call_arg_bytes`, `on_stub`, `on_intr`); `CreativeSynth` boot in `__init__`, `set_effects`, `send_midi`, `reset_gm`, `send_sysex`, `send_midi_event`, `render_block` |
+| `synth_cli.py` | `_ensure_local_venv`; `list_audio_outputs`; `select_audio_output`; `next_output_wav_path`; `WavRecorder`; `WavLogController`; `_enable_posix_cbreak`/`poll_console_keys`; `parse_hex_bytes`; `load_midi_events`; `build_parser`; `main`; `run_midi_file`; `run_realtime`; `LinearResampler` |
+| `midiio.py` | `available_midi_backends`; `resolve_midi_backend`; WinMM backend (`WinMidiInput`, `MIDIHDR`, short + `MIM_LONGDATA`); RtMidi polling backend (`RtMidiInput`, short + SysEx); `open_midi_input`; backend-aware `list_midi_inputs`/`select_midi_input` |
 | `le_image.py` | LE/MZ loader + relocation/fixup application (`load_le(vxd_path, BASE)`) |
 | `driver/CTAUD9X.VXD` | Bundled VxD image; default target for the emulator. |
 | `driver/DEFAULT.ECW` | Bundled default 2 MB ECW bank loaded by the driver. |
@@ -244,7 +246,21 @@ Channel state is pointed to by `[state+0x44 + channel*4]`. Relevant channel fiel
 
 The driver's standard CC handler leaves CC91/CC93 stored but does not use them for effects; the renderer reads its own flag word instead. RPN 0/0 (`CC101=0`, `CC100=0`, then `CC6=N`) works natively in the driver; `CC38` (Data Entry LSB) is ignored and `CC6` is 7-bit, so `N` is `0..127` with no 24-semitone cap in the driver.
 
-Long MIDI (`MIM_LONGDATA`) and SysEx are intentionally not in the POC path. `FUN_000311D0` exists at port `+0x14` if you later trace long-message structure handling. RtMidi currently ignores SysEx/timing/active sensing before queueing; WinMM only enqueues short `MIM_DATA`.
+### SysEx and GM reset
+
+`FUN_0004EF40` (synth dword dispatcher at `FUN_00031030`) handles only status high nibbles `0x80`, `0x90`, `0xB0`, `0xC0`, `0xD0`, `0xE0`; there is no SysEx status case. Port `+0x10` (`FUN_000311B0`) forwards one dword to it. Port `+0x14` (`FUN_000311D0`) dereferences one dword from its pointer and forwards that dword through the same path; it is not a byte-stream SysEx receiver. Therefore arbitrary SysEx cannot be rendered by this synth engine.
+
+Host handling in `CreativeSynth`:
+
+- `send_sysex(data)` validates `F0...F7`, recognizes Universal Non-Real-Time GM messages `F0 7E <dev> 09 01|02|03 F7`, and calls `reset_gm()`; other SysEx returns `False`.
+- `reset_gm()` sends only driver-supported short messages per channel:
+  - CC120 (all sound off), CC123 (all notes off), CC121 (reset all controllers)
+  - sustain/sostenuto/soft/portamento off (CC64/66/67/65), modulation/breath off (CC1/2), portamento time (CC5), legato/hold2 off (CC68/69)
+  - volume 100 (CC7), pan center 64 (CC10), expression 127 (CC11), bank MSB/LSB 0 (CC0/32)
+  - pitch-bend center `E0 ch 00 40`
+  - program 0 (`C0 ch`)
+  - RPN 0/0 pitch-bend range 2 (`CC101/100/6/38`) then RPN null (`CC101=127`, `CC100=127`)
+- `send_midi_event(event)` dispatches integer short messages to `send_midi()` and bytes/bytearray/memoryview to `send_sysex()`.
 
 ### Software post-effects flags
 
@@ -305,13 +321,14 @@ Observed on the development machine:
 
 - `midiio.py` exposes the same live-input API across platforms:
   - WinMM backend is created only when `os.name == "nt"` and uses `ctypes.WinDLL("winmm")`:
-    - `midiInGetNumDevs`, `midiInGetDevCapsW`, `midiInOpen` with `CALLBACK_FUNCTION`, `midiInStart`, `midiInStop`, `midiInReset`, `midiInClose`.
-    - Callback enqueues only `MIM_DATA`.
-  - RtMidi backend lazily imports optional `python-rtmidi`; it opens a named input client, ignores sysex/timing/active sensing, and drains queued 3-byte events without callbacks so ordering stays deterministic with the render loop.
+    - `midiInGetNumDevs`, `midiInGetDevCapsW`, `midiInOpen` with `CALLBACK_FUNCTION`, `midiInStart`, `midiInStop`, `midiInReset`, `midiInClose`, plus `midiInPrepareHeader`/`midiInAddBuffer`/`midiInUnprepareHeader`.
+    - `WinMidiInput` posts one 64 KiB `MIDIHDR` (`SYSEX_BUFFER_SIZE`) and requeues it on `MIM_LONGDATA`/`MIM_LONGERROR`; callback enqueues short `MIM_DATA` dwords and SysEx `bytes`.
+    - **Shutdown trap:** set `_stopping = True` before `midiInStop`/`midiInReset`. `midiInReset` returns the pending long buffer via the callback; requeueing inside that callback deadlocks. Also ignore zero-length long callbacks; never fall back to copying the full 64 KiB buffer when `dwBytesRecorded == 0`.
+  - RtMidi backend lazily imports optional `python-rtmidi`; it opens a named input client, keeps SysEx enabled (`ignore_types(sysex=False, timing=True, active_sense=True)`), and drains queued events without callbacks so ordering stays deterministic with the render loop. `drain()` returns int short-message dwords and `bytes` for SysEx.
   - `default_midi_backend()` prefers WinMM on Windows/Wine and RtMidi elsewhere; CLI selection is `--midi-backend auto|winmm|rtmidi`.
 - `synth_cli.py`:
   - At import time, `_ensure_local_venv()` checks for `numpy`, `sounddevice`, `unicorn`, `capstone`, and `mido` (plus `rtmidi` on Linux); if any are missing and the adjacent `.venv` has a matching platform interpreter (`.venv\Scripts\python.exe` on Windows, `.venv/bin/python*` elsewhere), it re-runs the script under that interpreter (on Windows via `subprocess.call` so stdout/exit codes/Ctrl+C are preserved; `os.execv` elsewhere). This prevents `ModuleNotFoundError` when run with system `python`, and also works with a `.venv` created by uv.
-  - `build_parser()` defines the full `--help`/`--usage` prompt with grouped options and examples; `-?` and `/?` are normalized to `--help` in `main`.
+  - `build_parser()` defines the full `--help`/`--usage` prompt with grouped options and examples; `-?` and `/?` are normalized to `--help` in `main`. `--sysex HEX` is repeatable and sends startup SysEx via `parse_hex_bytes()`.
   - Invoking `synth_cli.py` with no arguments prints the help/usage prompt and exits 0. `--run` starts playback with automatic/default device selection (needed because no-arg invocation no longer starts the synth).
   - MIDI backend selection uses `resolve_midi_backend()` and `open_midi_input()`. `--midi-backend auto|winmm|rtmidi` defaults to `auto`; on Windows/Wine that prefers WinMM, elsewhere RtMidi.
   - `select_midi_input(spec=0, backend="auto")`: numeric 0-based index or case-insensitive substring within the selected backend; default `0`. WinMM and RtMidi indices are independent. Out-of-range errors point to `--list-devices`.
@@ -322,7 +339,7 @@ Observed on the development machine:
   - `WavRecorder`: streaming stereo int16/22,050 Hz WAV writer; `WavLogController` tracks the active recorder and `toggle()` stops or starts a new auto-numbered file. `run_realtime` writes the native (pre-resample) block to the active recorder and closes it in `finally`, including on `Ctrl+C`.
   - `poll_console_keys()`: non-blocking `msvcrt.kbhit/getwch` on Windows. On POSIX it first enables terminal cbreak/no-echo through `termios`, then uses nonblocking `select` + `read(1)`; restore is registered with `atexit`. This lets bare `W` toggle logging without Enter. `W`/`w` toggles WAV logging; `\x03` raises `KeyboardInterrupt`. Keep key polling non-blocking; do not use `input()`.
   - `run_realtime`: opens an `OutputStream` when audio is enabled, writes each block, and maintains real-time pacing using `time.monotonic` for stream/live-MIDI modes. Live WAV capture without audio (`--no-audio`) still paces via `live_midi`; do not remove this pacing or incoming MIDI lands in the wrong recording window. With `--wav`, audio setup failures warn and continue WAV-only.
-  - `load_midi_events(path)`: uses `mido` to merge tracks, track tempo changes with `mido.tick2second`, convert channel messages to the driver dword format, and schedule events at 22,050 Hz frame positions. SysEx/unsupported messages are skipped and counted. `run_midi_file` renders offline in 256-frame blocks; duration is MIDI length + `--tail`, or exact `--seconds` if supplied. `--midi-file` requires `--wav` and cannot be combined with `--test-note`.
+  - `load_midi_events(path)`: uses `mido` to merge tracks, track tempo changes with `mido.tick2second`, convert short channel messages to the driver dword format, retain `msg.type == "sysex"` as raw `F0..F7` bytes, and schedule events at 22,050 Hz frame positions. Only unsupported non-SysEx messages are skipped/counted. `run_midi_file` renders offline in 256-frame blocks and calls `synth.send_midi_event(event)`; unhandled non-GM SysEx is reported. Duration is MIDI length + `--tail`, or exact `--seconds` if supplied. `--midi-file` requires `--wav` and cannot be combined with `--test-note`.
   - Test note schedule: note-on at block 0; note-off after `hold_blocks = round(hold * 22050 / 256)` blocks.
 
 ## Portability contract
@@ -377,7 +394,7 @@ A successful live capture has nonzero PCM starting after the note-on and decayin
 
 ## Extension guidance
 
-- **Long MIDI / SysEx**: add support in both `midiio.py` backends (`MIM_LONGDATA` queue buffers for WinMM; disable RtMidi's sysex/timing filters and expose complete events), then trace the driver's port `+0x14` (`FUN_000311D0`) long-data layout before invoking it. Do not guess the MIDI_HDR/BX structure.
+- **Arbitrary SysEx**: live SysEx capture (`WinMM MIM_LONGDATA`, RtMidi SysEx) and offline SysEx are implemented, but CTAUD9X's synth engine has no SysEx dispatcher (`FUN_4EF40` only handles short channel messages). General SysEx cannot be rendered without a host-side semantic implementation like `reset_gm()`; do not claim SysEx bytes are passed intact to the driver. If adding another host-side SysEx interpreter, validate `F0..F7` and implement semantics with supported short messages. The WinMM long-buffer shutdown/requeue trap above applies when changing capture code.
 - **Backend/device indexing**: WinMM and RtMidi enumerate different port sets, so `--midi 0` is backend-specific. Keep `print_devices()` labels per backend and avoid assuming that the same numeric index names the same source on Windows and Linux.
 - **Bank selection**: currently `IFB+0x108` maps `default.ecw` to `--ecw`. Other name mappings can be added there after tracing how the driver requests bank names.
 - **New VxD versions**: hardcoded addresses and field offsets are specific to this `CTAUD9X.VXD`. For `HA10KX.VXD` or other variants, re-run the Ghidra/Unicorn landmarks and update boot addresses; don't assume compatibility.

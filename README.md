@@ -120,6 +120,26 @@ CC6   = N     (pitch-bend range in semitones)
 - Data Entry LSB (`CC38`) is ignored; range is integer semitones only.
 - The host passes these CC messages straight through, including for `--midi-file` and live MIDI input.
 
+## SysEx and GM Reset
+
+The CLI accepts SysEx from live MIDI inputs (WinMM `MIM_LONGDATA` on Windows/Wine, RtMidi SysEx events on Linux) and from Standard MIDI Files. `CTAUD9X.VXD`'s synth engine only dispatches short MIDI channel messages, so general SysEx cannot be rendered by the driver directly. The host handles General MIDI reset SysEx:
+
+```text
+F0 7E 7F 09 01 F7   (GM System On / GM reset)
+F0 7E 7F 09 03 F7   (GM2 System On)
+F0 7E 7F 09 02 F7   (GM System Off)
+```
+
+When one of these arrives, `CreativeSynth.send_sysex()` translates it into driver-supported short messages: all sound off / all notes off, reset controllers, GM channel defaults (volume `100`, pan center `64`, expression `127`, modulation/breath/pedals off), pitch-bend center, Bank 0 / Program 0, and pitch-bend range `2` semitones for every channel.
+
+To transmit SysEx explicitly from the CLI at startup:
+
+```powershell
+python synth_cli.py --run --sysex "F0 7E 7F 09 01 F7"
+```
+
+Other SysEx messages are accepted by the input layers and passed to `send_sysex()`, but are not implemented by the CTAUD9X engine; the CLI reports an unhandled-SysEx note instead of silently pretending they rendered. MIDI-file SysEx messages are included in the event timeline (not skipped).
+
 ## Common commands
 
 ```powershell
@@ -147,6 +167,9 @@ CC6   = N     (pitch-bend range in semitones)
 # Render with software reverb/chorus
 .venv\Scripts\python.exe synth_cli.py --wav song.wav --midi-file song.mid --reverb 3 --chorus 2
 
+# Transmit a GM reset SysEx at startup
+.venv\Scripts\python.exe synth_cli.py --run --sysex "F0 7E 7F 09 01 F7"
+
 # Force an output sample rate (the CLI resamples from 22,050 Hz)
 .venv\Scripts\python.exe synth_cli.py --test-note --seconds 1.2 --samplerate 48000
 
@@ -166,6 +189,7 @@ Press `Ctrl+C` to stop a realtime session.
 | `--run` | Start playback using default MIDI/audio indices (`0`) or explicit `--midi`/`--audio` values. Required when no other run option is given, because invoking `synth_cli.py` with no arguments prints the usage/help prompt. |
 | `--midi-backend BACKEND` | MIDI backend: `auto`, `winmm`, or `rtmidi`. Default `auto` prefers WinMM on Windows/Wine and RtMidi/ALSA/JACK on native Linux. |
 | `--midi SPEC` | MIDI input device index (0-based) or name substring within the selected backend. Default: `0`. |
+| `--sysex HEX` | Transmit a SysEx message at startup (hex bytes including `F0`/`F7`; repeatable). GM System On/Off is translated to driver messages. |
 | `--audio SPEC` | Audio output device index (0-based) or name substring. Default: `0`. |
 | `--samplerate HZ` | Output sample rate. Default: 22,050 if supported, else a supported rate with linear resampling. |
 | `--vxd PATH` | Path to `CTAUD9X.VXD`. Defaults to `driver\CTAUD9X.VXD` beside this script. |
@@ -190,11 +214,11 @@ Press `Ctrl+C` to stop a realtime session.
 1. Boots `CTAUD9X.VXD` in Unicorn using minimal Win9x VxD/COS shims.
 2. Creates the driver's ECW synth object through its own factory.
 3. Calls its ECW-loading start path, letting the driver open and parse `DEFAULT.ECW` through shimmed file APIs.
-4. Sends short MIDI messages from the selected live input backend (WinMM `MIM_DATA` on Windows/Wine, RtMidi/ALSA/JACK queue polling on Linux) into the driver's synth port.
+4. Sends short MIDI messages from the selected live input backend (WinMM `MIM_DATA` on Windows/Wine, RtMidi/ALSA/JACK queue polling on Linux) into the driver's synth port. SysEx messages are accepted as `MIM_LONGDATA` / RtMidi SysEx events; GM reset is translated into driver short messages.
 5. Calls the driver's render routine to produce 256-frame stereo 16-bit blocks at 22,050 Hz.
 6. Writes those blocks to the audio device or a WAV file.
 
-Short MIDI messages supported by the host path include notes, control changes, program changes, and pitch bend. RPN 0/0 (pitch-bend sensitivity) is handled by the driver itself; the host does not parse or rewrite it. The driver ignores CC91/CC93 for effects, so use `--reverb`/`--chorus` for post-effects. SysEx and long MIDI messages are not implemented in this POC.
+Short MIDI messages supported by the host path include notes, control changes, program changes, and pitch bend. RPN 0/0 (pitch-bend sensitivity) is handled by the driver itself; the host does not parse or rewrite it. The driver ignores CC91/CC93 for effects, so use `--reverb`/`--chorus` for post-effects. GM reset SysEx is supported via host-side translation; arbitrary SysEx is not handled by the CTAUD9X synth engine.
 
 ## Files
 
@@ -242,13 +266,13 @@ Known limitations:
 
 - Live MIDI on native Linux requires `python-rtmidi` and an ALSA sequencer/JACK port; Windows/Wine uses WinMM.
 - macOS is not part of the bundled dependency marker for `python-rtmidi`, though the offline and audio paths are otherwise portable.
-- Short MIDI only; no SysEx listener in the POC. SysEx/long messages in MIDI files are skipped with a count warning.
+- General SysEx is not handled by the CTAUD9X synth engine (its MIDI dispatcher only accepts short channel messages). GM System On/Off reset is translated to driver messages; other SysEx is reported as unhandled. WinMM `MIM_LONGDATA` and RtMidi SysEx capture are implemented.
 - WAV captures are always native 22,050 Hz stereo, even when audio playback uses linear resampling.
 - Hardcoded `CTAUD9X.VXD` addresses/objects; not a generic VxD loader. Other driver variants are not supported (yet).
 - If the audio device rejects 22,050 Hz, output is linearly resampled rather than using a high-quality resampler.
 - The ECW bank path is wired to the bundled `driver/DEFAULT.ECW`; alternate bank loading is possible by passing `--ecw`, but bank-selection MIDI semantics are not exposed as CLI options.
 
-# AI disclosure and acknowledgements
+## AI disclosure and acknowledgements
 
 **Q. This is AI slop isn't it?**
 

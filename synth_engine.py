@@ -737,6 +737,82 @@ class CreativeSynth:
         """Queue/send a raw MIM_DATA dword (status | data1<<8 | data2<<16)."""
         self._port_send(dword)
 
+    def reset_gm(self):
+        """Apply General MIDI System On defaults through driver short messages.
+
+        CTAUD9X's software-synth dispatcher (FUN_0004ef40) only accepts
+        channel messages, so GM reset SysEx is translated here into the same
+        controller/program/pitch-bend messages a GM synth would apply.
+        """
+        for ch in range(16):
+            status_cc = 0xB0 | ch
+            for cc, value in (
+                (120, 0),   # all sound off
+                (123, 0),   # all notes off
+                (121, 0),   # reset all controllers
+                (64, 0),    # sustain off
+                (66, 0),    # sostenuto off
+                (67, 0),    # soft pedal off
+                (65, 0),    # portamento off
+                (1, 0),     # modulation off
+                (2, 0),     # breath controller off
+                (5, 0),     # portamento time
+                (68, 0),    # legato footswitch off
+                (69, 0),    # hold 2 off
+                (7, 100),   # channel volume
+                (10, 64),   # pan center
+                (11, 127),  # expression
+                (0, 0),     # bank select MSB
+                (32, 0),    # bank select LSB
+            ):
+                self.send_midi(status_cc | (cc << 8) | (value << 16))
+            # Pitch bend center (14-bit 0x2000).
+            self.send_midi(0xE0 | ch | (0 << 8) | (0x40 << 16))
+            # Program 0 (piano); channel 10's percussion selection is driver-defined.
+            self.send_midi(0xC0 | ch)
+            # Pitch-bend sensitivity RPN 0/0 = 2 semitones, then deselect RPN.
+            for cc, value in (
+                (101, 0),
+                (100, 0),
+                (6, 2),
+                (38, 0),
+                (101, 127),
+                (100, 127),
+            ):
+                self.send_midi(status_cc | (cc << 8) | (value << 16))
+
+    def send_sysex(self, data: bytes) -> bool:
+        """Process one complete F0..F7 SysEx message.
+
+        The CTAUD9X synth engine has no SysEx dispatcher; GM System On/Off
+        (Universal Non-Real-Time sub-ID 09, messages 01/02/03) is translated
+        into driver short messages. Returns True when a message was handled.
+        """
+        if isinstance(data, (bytearray, memoryview)):
+            raw = bytes(data)
+        else:
+            raw = bytes(data)
+        if len(raw) < 2 or raw[0] != 0xF0 or raw[-1] != 0xF7:
+            raise ValueError("SysEx message must start with F0 and end with F7")
+        # Universal Non-Real-Time: F0 7E <device> 09 <on/off/gm2> F7
+        if (
+            len(raw) == 6
+            and raw[1] == 0x7E
+            and raw[2] < 0x80
+            and raw[3] == 0x09
+            and raw[4] in (0x01, 0x02, 0x03)
+        ):
+            self.reset_gm()
+            return True
+        return False
+
+    def send_midi_event(self, event) -> bool:
+        """Dispatch a short integer event or a SysEx bytes event."""
+        if isinstance(event, (bytes, bytearray, memoryview)):
+            return self.send_sysex(event)
+        self.send_midi(int(event))
+        return True
+
     def render_block(self) -> bytes:
         """Render one 256-frame 16-bit stereo block (1024 bytes, 22050 Hz)."""
         self.e.str_pos = 0  # selects base + half_bytes as destination

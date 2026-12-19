@@ -6,6 +6,8 @@ Backends:
 
 The public API mirrors the old WinMM-only wrapper: ``list_midi_inputs``,
 ``select_midi_input``, and an input object with ``open/start/stop/drain``.
+``drain()`` returns short messages as int MIM_DATA dwords and SysEx messages
+as raw ``bytes`` objects.
 """
 
 from __future__ import annotations
@@ -28,6 +30,9 @@ if os.name == "nt":
 
     CALLBACK_FUNCTION = 0x00030000
     MIM_DATA = 0x3C3
+    MIM_LONGDATA = 0x3C4
+    MIM_LONGERROR = 0x3C6
+    MHDR_DONE = 0x1
 
     class MIDIINCAPSW(ctypes.Structure):
         _fields_ = [
@@ -36,6 +41,19 @@ if os.name == "nt":
             ("vDriverVersion", wintypes.UINT),
             ("szPname", wintypes.WCHAR * 32),
             ("dwSupport", wintypes.DWORD),
+        ]
+
+    class MIDIHDR(ctypes.Structure):
+        _fields_ = [
+            ("lpData", ctypes.c_void_p),
+            ("dwBufferLength", wintypes.DWORD),
+            ("dwBytesRecorded", wintypes.DWORD),
+            ("dwUser", ctypes.c_size_t),
+            ("dwFlags", wintypes.DWORD),
+            ("lpNext", ctypes.c_void_p),
+            ("reserved", ctypes.c_size_t),
+            ("dwOffset", wintypes.DWORD),
+            ("dwReserved", ctypes.c_size_t * 8),
         ]
 
     MIDIINPROC = ctypes.WINFUNCTYPE(
@@ -67,6 +85,24 @@ if os.name == "nt":
     winmm.midiInReset.argtypes = [wintypes.HANDLE]
     winmm.midiInClose.restype = wintypes.UINT
     winmm.midiInClose.argtypes = [wintypes.HANDLE]
+    winmm.midiInPrepareHeader.restype = wintypes.UINT
+    winmm.midiInPrepareHeader.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(MIDIHDR),
+        wintypes.UINT,
+    ]
+    winmm.midiInUnprepareHeader.restype = wintypes.UINT
+    winmm.midiInUnprepareHeader.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(MIDIHDR),
+        wintypes.UINT,
+    ]
+    winmm.midiInAddBuffer.restype = wintypes.UINT
+    winmm.midiInAddBuffer.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(MIDIHDR),
+        wintypes.UINT,
+    ]
 else:
     winmm = None
 
@@ -241,16 +277,45 @@ def midi_backend_display(backend: str) -> str:
 
 
 class WinMidiInput:
+    SYSEX_BUFFER_SIZE = 65536
+
     def __init__(self, device_index: int):
         self.device_index = device_index
-        self.messages: collections.deque[int] = collections.deque()
+        self.messages: collections.deque[object] = collections.deque()
         self._handle = wintypes.HANDLE()
         self._open = False
+        self._stopping = False
+        self._hdr = None
+        self._buffer = None
         self._callback = MIDIINPROC(self._midi_in_proc)
+
+    def _requeue_long_buffer(self, hmi):
+        if not self._open or self._stopping or self._hdr is None:
+            return
+        try:
+            self._hdr.dwBytesRecorded = 0
+            self._hdr.dwFlags &= ~MHDR_DONE
+            winmm.midiInAddBuffer(hmi, ctypes.byref(self._hdr), ctypes.sizeof(self._hdr))
+        except Exception:
+            pass
 
     def _midi_in_proc(self, hmi, msg, instance, param1, param2):
         if msg == MIM_DATA:
             self.messages.append(int(param1) & 0xFFFFFFFF)
+            return
+        if msg in (MIM_LONGDATA, MIM_LONGERROR):
+            try:
+                hdr = MIDIHDR.from_address(int(param1))
+                length = int(hdr.dwBytesRecorded)
+                if length > int(hdr.dwBufferLength):
+                    length = int(hdr.dwBufferLength)
+                if not self._stopping and msg == MIM_LONGDATA and length > 0 and hdr.lpData:
+                    data = ctypes.string_at(int(hdr.lpData), length)
+                    if data:
+                        self.messages.append(bytes(data))
+            except Exception:
+                pass
+            self._requeue_long_buffer(hmi)
 
     def open(self):
         cb_ptr = ctypes.cast(self._callback, ctypes.c_void_p)
@@ -263,7 +328,33 @@ class WinMidiInput:
         )
         if rc != 0:
             raise OSError(f"midiInOpen failed for device {self.device_index}: MMSYSERR={rc}")
+        try:
+            self._buffer = ctypes.create_string_buffer(self.SYSEX_BUFFER_SIZE)
+            self._hdr = MIDIHDR()
+            self._hdr.lpData = ctypes.cast(self._buffer, ctypes.c_void_p)
+            self._hdr.dwBufferLength = self.SYSEX_BUFFER_SIZE
+            self._hdr.dwBytesRecorded = 0
+            self._hdr.dwFlags = 0
+            rc = winmm.midiInPrepareHeader(
+                self._handle, ctypes.byref(self._hdr), ctypes.sizeof(self._hdr)
+            )
+            if rc != 0:
+                raise OSError(f"midiInPrepareHeader failed: MMSYSERR={rc}")
+            rc = winmm.midiInAddBuffer(
+                self._handle, ctypes.byref(self._hdr), ctypes.sizeof(self._hdr)
+            )
+            if rc != 0:
+                winmm.midiInUnprepareHeader(
+                    self._handle, ctypes.byref(self._hdr), ctypes.sizeof(self._hdr)
+                )
+                raise OSError(f"midiInAddBuffer failed: MMSYSERR={rc}")
+        except Exception:
+            self._hdr = None
+            self._buffer = None
+            winmm.midiInClose(self._handle)
+            raise
         self._open = True
+        self._stopping = False
 
     def start(self):
         if not self._open:
@@ -275,12 +366,22 @@ class WinMidiInput:
     def stop(self):
         if not self._open:
             return
+        self._stopping = True
         try:
             winmm.midiInStop(self._handle)
             winmm.midiInReset(self._handle)
         finally:
-            winmm.midiInClose(self._handle)
             self._open = False
+            if self._hdr is not None:
+                try:
+                    winmm.midiInUnprepareHeader(
+                        self._handle, ctypes.byref(self._hdr), ctypes.sizeof(self._hdr)
+                    )
+                except Exception:
+                    pass
+                self._hdr = None
+                self._buffer = None
+            winmm.midiInClose(self._handle)
 
     def drain(self):
         out = []
@@ -320,7 +421,7 @@ class RtMidiInput:
             raise OSError(
                 f"rtmidi open_port failed for device {self.device_index} ({self.backend_name}): {exc}"
             ) from exc
-        self._midi.ignore_types(sysex=True, timing=True, active_sense=True)
+        self._midi.ignore_types(sysex=False, timing=True, active_sense=True)
 
     def start(self):
         if self._midi is None:
@@ -344,10 +445,17 @@ class RtMidiInput:
             if result is None:
                 break
             event, _delta = result
-            data = list(event)
-            if not data or len(data) < 3:
+            data = [int(b) & 0xFF for b in event]
+            if not data:
                 continue
-            out.append((data[0] & 0xFF) | ((data[1] & 0x7F) << 8) | ((data[2] & 0x7F) << 16))
+            if data[0] == 0xF0 or len(data) > 3:
+                out.append(bytes(data))
+                continue
+            if len(data) < 2:
+                continue
+            d1 = data[1] & 0x7F
+            d2 = data[2] & 0x7F if len(data) > 2 else 0
+            out.append((data[0] & 0xFF) | (d1 << 8) | (d2 << 16))
         return out
 
     def __enter__(self):

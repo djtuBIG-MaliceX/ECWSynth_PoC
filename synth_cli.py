@@ -335,6 +335,31 @@ def poll_console_keys():
     return keys
 
 
+def parse_hex_bytes(text):
+    """Parse compact or space-separated hex bytes, e.g. 'F07E7F0901F7'."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("empty hex byte string")
+    parts = text.replace(",", " ").replace(":", " ").replace("-", " ").split()
+    if len(parts) == 1 and len(parts[0]) > 2:
+        token = parts[0][2:] if parts[0].lower().startswith("0x") else parts[0]
+        if len(token) % 2:
+            raise ValueError(f"odd-length hex string: {parts[0]!r}")
+        try:
+            return bytes.fromhex(token)
+        except ValueError as exc:
+            raise ValueError(f"invalid hex bytes: {parts[0]!r}") from exc
+    out = bytearray()
+    for part in parts:
+        token = part[2:] if part.lower().startswith("0x") else part
+        if len(token) != 2:
+            raise ValueError(f"each hex byte must have two digits: {part!r}")
+        try:
+            out.append(int(token, 16))
+        except ValueError as exc:
+            raise ValueError(f"invalid hex byte: {part!r}") from exc
+    return bytes(out)
+
+
 def midi_message_to_dword(msg):
     if msg.is_meta:
         return None
@@ -350,7 +375,11 @@ def midi_message_to_dword(msg):
 
 
 def load_midi_events(path):
-    """Read a Standard MIDI File into (frame, dword) events at 22,050 Hz."""
+    """Read a Standard MIDI File into (frame, int|bytes) events at 22,050 Hz.
+
+    Short channel messages are stored as int MIM_DATA dwords; SysEx messages
+    are stored as complete F0..F7 bytes objects.
+    """
     mid = mido.MidiFile(str(path))
     tpb = max(1, int(mid.ticks_per_beat or 480))
     tempo = 500000
@@ -365,6 +394,14 @@ def load_midi_events(path):
             tempo = msg.tempo
             continue
         if msg.is_meta:
+            continue
+        if msg.type == "sysex":
+            try:
+                raw = bytes(msg.bytes())
+            except Exception:
+                skipped += 1
+                continue
+            events.append((int(round(elapsed * SAMPLE_RATE)), raw))
             continue
         dword = midi_message_to_dword(msg)
         if dword is None:
@@ -443,6 +480,9 @@ Examples:
 
   synth_cli.py --run --reverb 2 --chorus 1
       Enable the driver software reverb and chorus post-effects.
+
+  synth_cli.py --run --sysex "F0 7E 7F 09 01 F7"
+      Transmit a GM System On/reset SysEx at startup (translated to driver messages).
 """
     parser = argparse.ArgumentParser(
         prog="synth_cli.py",
@@ -487,6 +527,16 @@ Examples:
         help=(
             "MIDI input device index (0-based) or name substring within the selected backend "
             "(default: 0; use --list-devices)"
+        ),
+    )
+    audio.add_argument(
+        "--sysex",
+        action="append",
+        default=[],
+        metavar="HEX",
+        help=(
+            "Transmit a SysEx message at startup (hex bytes including F0..F7; repeatable). "
+            "GM System On/Off (F0 7E 7F 09 01 F7) is translated to driver messages."
         ),
     )
     audio.add_argument(
@@ -664,6 +714,20 @@ def main(argv=None):
                 file=sys.stderr,
             )
 
+        for sysex_hex in args.sysex:
+            try:
+                sysex = parse_hex_bytes(sysex_hex)
+                handled = synth.send_sysex(sysex)
+            except Exception as exc:
+                print(f"SysEx error: {exc}", file=sys.stderr)
+                return 2
+            if not handled:
+                print(
+                    f"Note: SysEx {sysex.hex(' ')} not supported by CTAUD9X synth; "
+                    "GM System On/Off reset is translated.",
+                    file=sys.stderr,
+                )
+
         if args.midi_file:
             return run_midi_file(args, synth, seconds)
 
@@ -754,12 +818,14 @@ def run_midi_file(args, synth, seconds: float):
     recorder = WavRecorder(args.wav)
     event_index = 0
     sent_events = 0
+    unhandled_sysex = 0
     position = 0
     try:
         while position < total_frames:
             block_end = position + 256
             while event_index < len(events) and events[event_index][0] < block_end:
-                synth.send_midi(events[event_index][1])
+                if not synth.send_midi_event(events[event_index][1]):
+                    unhandled_sysex += 1
                 event_index += 1
                 sent_events += 1
             raw = synth.render_block()
@@ -774,7 +840,13 @@ def run_midi_file(args, synth, seconds: float):
 
     if skipped:
         print(
-            f"Note: skipped {skipped} unsupported MIDI message(s) (for example SysEx).",
+            f"Note: skipped {skipped} unsupported MIDI message(s).",
+            file=sys.stderr,
+        )
+    if unhandled_sysex:
+        print(
+            f"Note: {unhandled_sysex} SysEx message(s) not supported by CTAUD9X synth; "
+            "GM System On/Off reset is translated.",
             file=sys.stderr,
         )
     print(
@@ -833,6 +905,7 @@ def run_realtime(
 
     start = time.monotonic()
     i = 0
+    sysex_warned = False
     try:
         while True:
             if frames_target is not None and i * 256 >= frames_target:
@@ -856,7 +929,13 @@ def run_realtime(
                     note_off_sent = True
             elif midi_input:
                 for msg in midi_input.drain():
-                    synth.send_midi(msg)
+                    if not synth.send_midi_event(msg) and not sysex_warned:
+                        print(
+                            "Note: SysEx message not supported by CTAUD9X synth; "
+                            "GM System On/Off reset is translated.",
+                            file=sys.stderr,
+                        )
+                        sysex_warned = True
             raw = synth.render_block()
             block = np.frombuffer(raw, dtype="<i2").reshape(-1, 2)
             if frames_target is not None:
