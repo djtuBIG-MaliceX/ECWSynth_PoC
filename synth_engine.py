@@ -796,9 +796,14 @@ class CreativeSynth:
         flags = ((reverb & 3) << 16) | ((chorus & 3) << 8) | (spatial & 3)
         return self.set_renderer_flags(flags)
 
+    def get_renderer_flags(self) -> int:
+        if not self.renderer_flags_ptr:
+            raise RuntimeError("renderer flags pointer not initialized")
+        return self.e.r32(self.renderer_flags_ptr)
+
     def get_effects(self) -> dict:
         """Return the current software post-effect field values."""
-        flags = self.e.r32(self.renderer_flags_ptr)
+        flags = self.get_renderer_flags()
         return {
             "reverb": (flags >> 16) & 3,
             "chorus": (flags >> 8) & 3,

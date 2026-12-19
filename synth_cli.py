@@ -87,6 +87,11 @@ from midiio import (
     rtmidi_import_error,
     select_midi_input,
 )
+from native_engine import (
+    NativeCreativeSynth,
+    NativeCreativeWdmSynth,
+    native_worker_available,
+)
 
 
 def list_audio_outputs():
@@ -472,6 +477,9 @@ Examples:
   synth_cli.py --driver wdm --test-note --seconds 1.2 --no-audio --wav wdm.wav
       Use the WDM driver engine (CTAUD2K.SYS) instead of CTAUD9X.VXD.
 
+  synth_cli.py --engine native --driver wdm --wav wdm.wav --test-note --no-audio
+      Run the driver code natively in ecwsynth-worker.exe instead of Unicorn.
+
   synth_cli.py --test-note --seconds 2 --note 60 --velocity 100 --hold 0.8
       Play a scheduled test note without MIDI input.
 
@@ -498,10 +506,10 @@ Examples:
         prog="synth_cli.py",
         usage="python synth_cli.py [options]",
         description=(
-            "Creative S/W Synth CLI host. Runs CTAUD9X.VXD (or the WDM "
-            "CTAUD2K.SYS driver with --driver wdm) in Unicorn, loads DEFAULT.ECW "
-            "through the driver's own loader, accepts MIDI input, and plays "
-            "22,050 Hz stereo output or writes a WAV file."
+            "Creative S/W Synth CLI host. Runs CTAUD9X.VXD or CTAUD2K.SYS "
+            "(--driver wdm) in Unicorn or natively via ecwsynth-worker.exe, "
+            "loads DEFAULT.ECW through the driver's own loader, accepts MIDI "
+            "input, and plays 22,050 Hz stereo output or writes a WAV file."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=epilog,
@@ -512,6 +520,16 @@ Examples:
         default="vxd",
         choices=("vxd", "wdm"),
         help="Synth driver engine to run: vxd (CTAUD9X.VXD, default) or wdm (CTAUD2K.SYS)",
+    )
+    driver.add_argument(
+        "--engine",
+        default="auto",
+        choices=("auto", "unicorn", "native"),
+        help=(
+            "Execution backend: auto prefers native ecwsynth-worker.exe when built, "
+            "otherwise falls back to Unicorn; unicorn forces emulation; native requires "
+            "native/bin/ecwsynth-worker.exe (default: auto)"
+        ),
     )
     driver.add_argument(
         "--vxd",
@@ -711,6 +729,7 @@ def main(argv=None):
     midi_input = None
     midi_name = None
     midi_backend = None
+    synth = None
     try:
         if not args.test_note and not args.midi_file:
             try:
@@ -721,17 +740,33 @@ def main(argv=None):
                 print(f"MIDI input error: {exc}", file=sys.stderr)
                 print("Run with --help for all supported arguments.", file=sys.stderr)
                 return 2
+        native_available = native_worker_available()
+        engine = args.engine
+        if engine == "auto":
+            engine = "native" if native_available else "unicorn"
+        elif engine == "native" and not native_available:
+            print(
+                "Native engine requested but ecwsynth-worker.exe was not found. "
+                "Build native/ (see README) or set ECWSYNTH_NATIVE_WORKER.",
+                file=sys.stderr,
+            )
+            return 2
         if args.driver == "wdm":
             driver_label = os.path.basename(args.wdm) or "CTAUD2K.SYS"
-            synth_cls = CreativeWdmSynth
+            synth_cls = NativeCreativeWdmSynth if engine == "native" else CreativeWdmSynth
             driver_path = args.wdm
         else:
             driver_label = os.path.basename(args.vxd) or "CTAUD9X.VXD"
-            synth_cls = CreativeSynth
+            synth_cls = NativeCreativeSynth if engine == "native" else CreativeSynth
             driver_path = args.vxd
-        print(f"Loading {driver_label} and ECW bank...", file=sys.stderr)
+        print(f"Loading {driver_label} ({engine}) and ECW bank...", file=sys.stderr)
         t0 = time.monotonic()
-        synth = synth_cls(driver_path, ecw)
+        try:
+            synth = synth_cls(driver_path, ecw)
+        except Exception as exc:
+            print(f"Synth load error: {exc}", file=sys.stderr)
+            print("Run with --help for all supported arguments.", file=sys.stderr)
+            return 2
         print(f"Synth ready in {time.monotonic() - t0:.2f}s (22,050 Hz stereo int16)", file=sys.stderr)
         synth.set_effects(
             reverb=args.reverb,
@@ -817,6 +852,10 @@ def main(argv=None):
     finally:
         if midi_input:
             midi_input.stop()
+        if synth is not None:
+            close = getattr(synth, "close", None)
+            if close is not None:
+                close()
 
 
 def send_test_note_on(synth, args):
