@@ -2,7 +2,7 @@
 
 A Windows command-line host for the Creative AudioPCI **software synthesizer** from `CTAUD9X.VXD`.
 
-The original VxD code runs inside an emulated x86 environment (Unicorn). The driver itself loads and parses `DEFAULT.ECW`; there is no reimplemented ECW parser in this project. MIDI input is taken from a Windows MIDI input port (for example, `loopMIDI Port`) and the rendered 22,050 Hz stereo PCM is sent to a Windows audio output device.
+The original VxD code runs inside an emulated x86 environment (Unicorn). The driver itself loads and parses `DEFAULT.ECW`; there is no reimplemented ECW parser in this project. MIDI input is taken from a Windows MIDI input port (for example, `loopMIDI Port`) or a Standard MIDI File, and the rendered 22,050 Hz stereo PCM is sent to a Windows audio output device and/or captured to a WAV file.
 
 ## Requirements
 
@@ -18,6 +18,7 @@ The original VxD code runs inside an emulated x86 environment (Unicorn). The dri
   - `capstone` — call-site stack-cleanup detection for stub returns
   - `numpy` — PCM handling
   - `sounddevice` — Windows audio output
+  - `mido` — Standard MIDI File parsing for `--midi-file`
 
 Using uv (if installed, this creates/uses `.venv` from `pyproject.toml` and `uv.lock`):
 
@@ -29,7 +30,7 @@ Recreating with pip:
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\python.exe -m pip install capstone numpy sounddevice unicorn
+.venv\Scripts\python.exe -m pip install capstone mido numpy sounddevice unicorn
 ```
 
 `python synth_cli.py --run` also works with your system Python: if a required module is missing, the script automatically re-executes itself with the bundled `.venv\Scripts\python.exe`.
@@ -56,6 +57,17 @@ cd D:\Downloads\sbpci128_unpacked\swsynth_poc
 
 By default, `--midi` and `--audio` both use numeric index `0` into the currently available device lists. Run `--list-devices` to query the current 0-based MIDI input and stereo audio output lists. Name substrings are also accepted for convenience.
 
+## WAV logging during real-time runs
+
+Press `W` in the terminal while a real-time run is active to toggle WAV logging:
+
+- Starting logging creates `ecwsynth_output_YYYYMMDD_N.wav` in the current working directory. `N` starts at `1` and increases past the highest matching date/index file already present.
+- Pressing `W` again stops and finalizes the file. Pressing `W` a third time starts a new auto-numbered file.
+- If `--wav PATH` was supplied, that file starts recording immediately; pressing `W` stops it, and pressing `W` again starts an auto-numbered file.
+- `Ctrl+C` stops the run and finalizes any active WAV file.
+
+Recorded WAVs are always the synth's native stereo 16-bit 22,050 Hz output, even if speakers are playing a resampled rate.
+
 ## Common commands
 
 ```powershell
@@ -65,11 +77,17 @@ By default, `--midi` and `--audio` both use numeric index `0` into the currently
 # Play a scheduled test note (no MIDI input required)
 .venv\Scripts\python.exe synth_cli.py --test-note --seconds 2 --note 60 --velocity 100 --hold 0.8
 
-# Render a test note to a WAV file
+# Play a test note and record it (also plays to speakers if available)
 .venv\Scripts\python.exe synth_cli.py --wav test_note.wav --test-note --seconds 2 --note 60
 
-# Capture live MIDI input to a WAV in real time
-.venv\Scripts\python.exe synth_cli.py --wav midi_capture.wav --seconds 10 --midi 0
+# Run live MIDI, play to speakers if available, and record to a WAV until Ctrl+C
+.venv\Scripts\python.exe synth_cli.py --wav midi_capture.wav --run
+
+# Run live MIDI and record to a WAV without opening an audio output device
+.venv\Scripts\python.exe synth_cli.py --wav midi_capture.wav --run --no-audio
+
+# Render a Standard MIDI File offline to a WAV
+.venv\Scripts\python.exe synth_cli.py --wav song.wav --midi-file song.mid
 
 # Force an output sample rate (the CLI resamples from 22,050 Hz)
 .venv\Scripts\python.exe synth_cli.py --test-note --seconds 1.2 --samplerate 48000
@@ -93,12 +111,15 @@ Press `Ctrl+C` to stop a realtime session.
 | `--samplerate HZ` | Output sample rate. Default: 22,050 if supported, else a supported rate with linear resampling. |
 | `--vxd PATH` | Path to `CTAUD9X.VXD`. Defaults to `driver\CTAUD9X.VXD` beside this script. |
 | `--ecw PATH` | Path to the ECW bank. Defaults to `driver\DEFAULT.ECW` beside this script. |
-| `--wav PATH` | Render to WAV instead of opening an audio output device. |
+| `--wav PATH` | Record to WAV while running. Live runs also play audio when available and continue until `Ctrl+C` unless `--seconds` is set. With `--midi-file`, renders offline. |
+| `--no-audio` | Do not open an audio output device. Useful with `--wav` for live capture or offline rendering. |
+| `--midi-file PATH` | Render a Standard MIDI File offline to the `--wav` path. Requires `--wav`; live `--midi` input is ignored. |
+| `--tail SECONDS` | Seconds to render after the last MIDI-file event in offline mode (default `1.5`). |
 | `--test-note` | Send a scheduled note-on/note-off instead of using MIDI input. |
 | `--note N` | Test note number (default `60`, middle C). |
 | `--velocity V` | Test note velocity (default `100`). |
 | `--hold SECONDS` | Test note hold duration before note-off (default `0.8`). |
-| `--seconds SECONDS` | Run duration. `0` in realtime mode means run until `Ctrl+C`; WAV/test-note mode defaults to 2 seconds. |
+| `--seconds SECONDS` | Run duration. `0` means run until `Ctrl+C`; `--test-note` defaults to 2 seconds; MIDI-file mode defaults to file length plus `--tail`. |
 
 ## How it works
 
@@ -117,7 +138,7 @@ Short MIDI messages supported by the host path include notes, control changes, p
 
 | File | Purpose |
 |---|---|
-| `synth_cli.py` | Command-line interface, WAV/realtime output, device selection, resampling. |
+| `synth_cli.py` | Command-line interface, realtime audio, WAV capture/toggle, MIDI-file offline rendering, device selection, resampling. |
 | `synth_engine.py` | Unicorn boot sequence, VxD/COS stubs, synth object lifecycle, MIDI send and render API. |
 | `winmidi.py` | `ctypes` WinMM MIDI input wrapper and device selection. |
 | `le_image.py` | Linear Executable (LE) image loader with relocations/fixups. |
@@ -138,15 +159,20 @@ If no sound is produced:
    ```
 3. Test offline rendering:
    ```powershell
-   .venv\Scripts\python.exe synth_cli.py --wav out.wav --test-note --seconds 1.2 --note 60
+   .venv\Scripts\python.exe synth_cli.py --wav out.wav --test-note --seconds 1.2 --note 60 --no-audio
    ```
    A working C4 test note produces stereo 22,050 Hz audio with a fundamental near 260–262 Hz and audible release after the note-off.
-4. Check driver/bank paths with `--vxd` and `--ecw`. The internal addresses and file API behavior are specific to `CTAUD9X.VXD`; bundled copies are in `driver/`.
+4. Test offline MIDI-file rendering:
+   ```powershell
+   .venv\Scripts\python.exe synth_cli.py --wav out.wav --midi-file song.mid --no-audio
+   ```
+5. Check driver/bank paths with `--vxd` and `--ecw`. The internal addresses and file API behavior are specific to `CTAUD9X.VXD`; bundled copies are in `driver/`.
 
 Known limitations:
 
 - Windows-only MIDI/audio integration.
-- Short MIDI only; no SysEx listener in the POC.
+- Short MIDI only; no SysEx listener in the POC. SysEx/long messages in MIDI files are skipped with a count warning.
+- WAV captures are always native 22,050 Hz stereo, even when audio playback uses linear resampling.
 - Hardcoded `CTAUD9X.VXD` addresses/objects; not a generic VxD loader.
 - If the audio device rejects 22,050 Hz, output is linearly resampled rather than using a high-quality resampler.
 - The ECW bank path is wired to the bundled `driver/DEFAULT.ECW`; alternate bank loading is possible by passing `--ecw`, but bank-selection MIDI semantics are not exposed as CLI options.

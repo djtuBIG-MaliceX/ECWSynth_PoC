@@ -9,18 +9,19 @@ Unicorn, accepts MIDI from a Windows MIDI input port, and plays the rendered
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 import wave
+from datetime import datetime
 from pathlib import Path
 
 
 def _ensure_local_venv():
     """Re-exec with the bundled venv if the current interpreter lacks deps."""
     import importlib.util
-    import os
 
-    required = ("numpy", "sounddevice", "unicorn", "capstone")
+    required = ("numpy", "sounddevice", "unicorn", "capstone", "mido")
     missing = False
     for name in required:
         try:
@@ -54,6 +55,7 @@ def _ensure_local_venv():
 
 _ensure_local_venv()
 
+import mido
 import numpy as np
 
 from synth_engine import (
@@ -158,6 +160,168 @@ class LinearResampler:
         return np.clip(np.asarray(out, dtype=np.float32), -32768, 32767).astype(np.int16)
 
 
+def next_output_wav_path(directory=None, now=None):
+    base = Path(directory) if directory is not None else Path.cwd()
+    day = (now or datetime.now()).strftime("%Y%m%d")
+    prefix = f"ecwsynth_output_{day}_"
+    max_index = 0
+    for entry in base.glob(prefix + "*.wav"):
+        if not entry.is_file():
+            continue
+        suffix = entry.stem[len(prefix):]
+        if suffix.isdigit():
+            max_index = max(max_index, int(suffix))
+    return base / f"{prefix}{max_index + 1}.wav"
+
+
+class WavRecorder:
+    def __init__(self, path, samplerate=SAMPLE_RATE, channels=CHANNELS):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._wave = wave.open(str(self.path), "wb")
+        self._wave.setnchannels(channels)
+        self._wave.setsampwidth(2)
+        self._wave.setframerate(samplerate)
+        self.frames = 0
+        self.peak = 0
+
+    def write(self, block: np.ndarray):
+        if self._wave is None:
+            return
+        arr = np.asarray(block, dtype=np.int16)
+        if arr.size == 0:
+            return
+        self._wave.writeframes(arr.astype("<i2", copy=False).tobytes())
+        self.frames += int(arr.shape[0])
+        peak = int(np.max(np.abs(arr.astype(np.int32))))
+        if peak > self.peak:
+            self.peak = peak
+
+    def close(self):
+        if self._wave is not None:
+            try:
+                self._wave.close()
+            finally:
+                self._wave = None
+        return self.frames, self.peak
+
+
+class WavLogController:
+    def __init__(self):
+        self.recorder = None
+
+    @property
+    def active(self):
+        return self.recorder is not None
+
+    def start(self, path):
+        if self.recorder is not None:
+            self.stop()
+        self.recorder = WavRecorder(path)
+        print(f"WAV logging started: {self.recorder.path}", file=sys.stderr)
+        return self.recorder
+
+    def stop(self):
+        if self.recorder is None:
+            return None
+        recorder = self.recorder
+        self.recorder = None
+        frames, peak = recorder.close()
+        print(
+            f"WAV logging stopped: {recorder.path} "
+            f"({frames} frames, {frames / SAMPLE_RATE:.2f}s, peak={peak})",
+            file=sys.stderr,
+        )
+        return recorder
+
+    def toggle(self, auto_path_factory=next_output_wav_path):
+        if self.recorder is not None:
+            self.stop()
+            return False
+        path = auto_path_factory() if auto_path_factory else next_output_wav_path()
+        self.start(path)
+        return True
+
+    def write(self, block: np.ndarray):
+        if self.recorder is not None:
+            self.recorder.write(block)
+
+    def close(self):
+        if self.recorder is not None:
+            self.stop()
+
+
+def poll_console_keys():
+    """Return any pending console keys without blocking."""
+    if os.name == "nt":
+        try:
+            import msvcrt
+
+            keys = []
+            while msvcrt.kbhit():
+                keys.append(msvcrt.getwch())
+            return keys
+        except Exception:
+            return []
+    keys = []
+    try:
+        if not sys.stdin.isatty():
+            return keys
+        import select
+
+        while True:
+            ready, _, _ = select.select([sys.stdin], [], [], 0)
+            if not ready:
+                break
+            ch = sys.stdin.read(1)
+            if not ch:
+                break
+            keys.append(ch)
+    except Exception:
+        pass
+    return keys
+
+
+def midi_message_to_dword(msg):
+    if msg.is_meta:
+        return None
+    try:
+        data = msg.bytes()
+    except Exception:
+        return None
+    if not data or data[0] >= 0xF0 or len(data) > 3:
+        return None
+    d1 = data[1] if len(data) > 1 else 0
+    d2 = data[2] if len(data) > 2 else 0
+    return data[0] | (d1 << 8) | (d2 << 16)
+
+
+def load_midi_events(path):
+    """Read a Standard MIDI File into (frame, dword) events at 22,050 Hz."""
+    mid = mido.MidiFile(str(path))
+    tpb = max(1, int(mid.ticks_per_beat or 480))
+    tempo = 500000
+    elapsed = 0.0
+    events = []
+    skipped = 0
+    tracks = mid.tracks[0] if len(mid.tracks) == 1 else mido.merge_tracks(mid.tracks)
+    for msg in tracks:
+        if msg.time:
+            elapsed += mido.tick2second(msg.time, tpb, tempo)
+        if msg.type == "set_tempo":
+            tempo = msg.tempo
+            continue
+        if msg.is_meta:
+            continue
+        dword = midi_message_to_dword(msg)
+        if dword is None:
+            skipped += 1
+            continue
+        events.append((int(round(elapsed * SAMPLE_RATE)), dword))
+    events.sort(key=lambda item: item[0])
+    return events, skipped, elapsed
+
+
 def print_devices():
     print("MIDI inputs (WinMM, 0-based index):")
     midis = list_midi_inputs()
@@ -186,11 +350,12 @@ Examples:
       Print this usage/help prompt (same as --help / --usage).
 
   synth_cli.py --run
-      Run with automatic MIDI input selection (prefers loopMIDI) and
-      the system default audio output.
+      Run live MIDI with default devices. Press W to toggle WAV logging
+      (auto-named ecwsynth_output_YYYYMMDD_N.wav in the current directory);
+      press Ctrl+C to stop.
 
   synth_cli.py --list-devices
-      Show MIDI input and audio output device numbers/names.
+      Show MIDI input and stereo audio output device indices/names.
 
   synth_cli.py --midi 0 --audio 0
       Use explicit numeric MIDI and audio device indices (from --list-devices).
@@ -198,11 +363,15 @@ Examples:
   synth_cli.py --test-note --seconds 2 --note 60 --velocity 100 --hold 0.8
       Play a scheduled test note without MIDI input.
 
-  synth_cli.py --wav test_note.wav --test-note --seconds 2 --note 60
-      Render a test note to a 22,050 Hz stereo WAV file offline.
+  synth_cli.py --wav session.wav --run
+      Run live MIDI, play through speakers when available, and record
+      continuously to session.wav until Ctrl+C.
 
-  synth_cli.py --wav midi_capture.wav --seconds 10 --midi "loopMIDI Port"
-      Capture live MIDI input to a WAV in real time.
+  synth_cli.py --wav song.wav --midi-file song.mid
+      Render a Standard MIDI File offline to a 22,050 Hz stereo WAV.
+
+  synth_cli.py --wav capture.wav --no-audio --run
+      Record live MIDI to a WAV without opening an audio output device.
 
   synth_cli.py --test-note --seconds 1.2 --samplerate 48000
       Play a test note with output resampled to 48,000 Hz.
@@ -256,10 +425,28 @@ Examples:
         "--wav",
         default=None,
         metavar="PATH",
-        help="Render to a WAV file instead of playing through an audio output device",
+        help="Record to WAV while running (also plays audio if available; live run continues until Ctrl+C unless --seconds). With --midi-file, renders offline.",
+    )
+    audio.add_argument(
+        "--no-audio",
+        action="store_true",
+        help="Do not open an audio output device (useful with --wav for live capture/offline work)",
     )
 
     render = parser.add_argument_group("Render / test options")
+    render.add_argument(
+        "--midi-file",
+        default=None,
+        metavar="PATH",
+        help="Render a Standard MIDI File offline (requires --wav; live --midi input is not used)",
+    )
+    render.add_argument(
+        "--tail",
+        type=float,
+        default=1.5,
+        metavar="SECONDS",
+        help="Seconds to render after the last MIDI-file event in offline mode (default: 1.5)",
+    )
     render.add_argument(
         "--run",
         action="store_true",
@@ -270,7 +457,7 @@ Examples:
         type=float,
         default=0.0,
         metavar="SECONDS",
-        help="Run duration in seconds (0 = run forever in realtime mode; WAV/test-note mode defaults to 2 seconds)",
+        help="Run duration in seconds (0 = run until Ctrl+C; --test-note defaults to 2 seconds; MIDI-file mode defaults to file length + --tail)",
     )
     render.add_argument(
         "--test-note",
@@ -327,16 +514,24 @@ def main(argv=None):
         print_devices()
         return 0
 
+    if args.midi_file:
+        if not args.wav:
+            ap.error("--midi-file requires --wav PATH")
+        if args.test_note:
+            ap.error("--midi-file cannot be combined with --test-note")
+    if args.no_audio and not args.wav and not args.midi_file:
+        ap.error("--no-audio requires --wav or --midi-file")
+
     ecw = args.ecw
 
     seconds = args.seconds
-    if seconds <= 0 and (args.wav or args.test_note):
+    if seconds <= 0 and args.test_note:
         seconds = 2.0
 
     midi_input = None
     midi_name = None
     try:
-        if not args.test_note:
+        if not args.test_note and not args.midi_file:
             try:
                 midi_idx, midi_name = select_midi_input(args.midi)
                 midi_input = WinMidiInput(midi_idx)
@@ -349,29 +544,57 @@ def main(argv=None):
         synth = CreativeSynth(args.vxd, ecw)
         print(f"Synth ready in {time.monotonic() - t0:.2f}s (22,050 Hz stereo int16)", file=sys.stderr)
 
-        if args.wav:
-            if midi_input:
-                midi_input.open(); midi_input.start()
-            return run_wav(args, synth, midi_input, seconds)
-        else:
+        if args.midi_file:
+            return run_midi_file(args, synth, seconds)
+
+        dev = None
+        out_rate = None
+        dev_name = None
+        resampler = None
+        if not args.no_audio:
             import sounddevice as sd
             try:
                 dev, dev_name = select_audio_output(args.audio)
                 out_rate = choose_output_rate(sd, dev, args.samplerate)
+                resampler = LinearResampler(SAMPLE_RATE, out_rate) if out_rate != SAMPLE_RATE else None
             except Exception as exc:
-                print(f"Audio output error: {exc}", file=sys.stderr)
-                print("Run with --help for all supported arguments.", file=sys.stderr)
-                return 2
-            resampler = LinearResampler(SAMPLE_RATE, out_rate) if out_rate != SAMPLE_RATE else None
-            if midi_input:
-                midi_input.open(); midi_input.start()
-                print(f"MIDI input: {midi_name}", file=sys.stderr)
+                if args.wav:
+                    print(
+                        f"Audio output unavailable ({exc}); continuing with WAV only.",
+                        file=sys.stderr,
+                    )
+                    dev = None
+                    out_rate = None
+                    resampler = None
+                else:
+                    print(f"Audio output error: {exc}", file=sys.stderr)
+                    print("Run with --help for all supported arguments.", file=sys.stderr)
+                    return 2
+        if midi_input:
+            midi_input.open()
+            midi_input.start()
+            print(f"MIDI input: {midi_name}", file=sys.stderr)
+        if dev is not None:
             print(f"Audio output: {dev_name} @ {out_rate} Hz", file=sys.stderr)
-            if args.test_note:
-                print(f"Playing test note {args.note} for {seconds:.2f}s...", file=sys.stderr)
-            else:
-                print("Ready. Playing MIDI input; press Ctrl+C to stop.", file=sys.stderr)
-            return run_realtime(args, synth, midi_input, dev, out_rate, resampler, seconds)
+        elif args.wav:
+            print("Audio output: disabled/unavailable (WAV only)", file=sys.stderr)
+        if args.test_note:
+            print(f"Playing test note {args.note} for {seconds:.2f}s...", file=sys.stderr)
+        else:
+            print(
+                "Ready. Playing MIDI input; press W to toggle WAV logging, Ctrl+C to stop.",
+                file=sys.stderr,
+            )
+        return run_realtime(
+            args,
+            synth,
+            midi_input,
+            dev,
+            out_rate,
+            resampler,
+            seconds,
+            initial_wav_path=args.wav,
+        )
     finally:
         if midi_input:
             midi_input.stop()
@@ -387,84 +610,162 @@ def send_test_note_off(synth, args):
     synth.send_midi(msg)
 
 
-def run_wav(args, synth, midi_input, seconds: float):
-    frames_target = int(round(seconds * SAMPLE_RATE))
-    path = Path(args.wav)
-    if path.parent and not path.parent.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-    blocks = (frames_target + 255) // 256
-    frames = []
-    note_off_sent = False
-    hold_blocks = int(round(args.hold * SAMPLE_RATE / 256))
-    live_midi = midi_input is not None and not args.test_note
-    start = time.monotonic()
-    for i in range(blocks):
-        if args.test_note:
-            if i == 0:
-                send_test_note_on(synth, args)
-            if not note_off_sent and i >= hold_blocks:
-                send_test_note_off(synth, args)
-                note_off_sent = True
-        elif midi_input:
-            for msg in midi_input.drain():
-                synth.send_midi(msg)
-        raw = synth.render_block()
-        frames.append(np.frombuffer(raw, dtype="<i2").reshape(-1, 2))
-        if live_midi:
-            # Live MIDI capture must run in real time so incoming notes land
-            # in the recording window.
-            target = start + (i + 1) * 256 / SAMPLE_RATE
-            delay = target - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
-    data = np.concatenate(frames, axis=0)[:frames_target]
-    with wave.open(str(path), "wb") as w:
-        w.setnchannels(CHANNELS)
-        w.setsampwidth(2)
-        w.setframerate(SAMPLE_RATE)
-        w.writeframes(data.astype("<i2").tobytes())
-    peak = int(np.max(np.abs(data))) if len(data) else 0
-    print(f"Wrote {path} ({len(data)} frames, {seconds:.2f}s, peak={peak})", file=sys.stderr)
+def run_midi_file(args, synth, seconds: float):
+    try:
+        events, skipped, timeline = load_midi_events(args.midi_file)
+    except Exception as exc:
+        print(f"MIDI file error: {exc}", file=sys.stderr)
+        return 2
+
+    if seconds and seconds > 0:
+        total_frames = int(round(seconds * SAMPLE_RATE))
+    else:
+        tail_frames = max(0, int(round(max(0.0, args.tail) * SAMPLE_RATE)))
+        last_event_frame = events[-1][0] if events else 0
+        timeline_frames = int(round(timeline * SAMPLE_RATE))
+        total_frames = max(last_event_frame, timeline_frames) + tail_frames
+    if total_frames <= 0:
+        total_frames = 1
+
+    recorder = WavRecorder(args.wav)
+    event_index = 0
+    sent_events = 0
+    position = 0
+    try:
+        while position < total_frames:
+            block_end = position + 256
+            while event_index < len(events) and events[event_index][0] < block_end:
+                synth.send_midi(events[event_index][1])
+                event_index += 1
+                sent_events += 1
+            raw = synth.render_block()
+            block = np.frombuffer(raw, dtype="<i2").reshape(-1, 2)
+            remaining = total_frames - position
+            if remaining < 256:
+                block = block[:remaining]
+            recorder.write(block)
+            position += 256
+    finally:
+        frames, peak = recorder.close()
+
+    if skipped:
+        print(
+            f"Note: skipped {skipped} unsupported MIDI message(s) (for example SysEx).",
+            file=sys.stderr,
+        )
+    print(
+        f"Wrote {recorder.path} ({frames} frames, {frames / SAMPLE_RATE:.2f}s, "
+        f"peak={peak}, midi events={sent_events}/{len(events)})",
+        file=sys.stderr,
+    )
     return 0
 
 
-def run_realtime(args, synth, midi_input, device, out_rate, resampler, seconds: float):
-    import sounddevice as sd
-
-    blocks = (int(round(seconds * SAMPLE_RATE)) + 255) // 256 if seconds and seconds > 0 else None
+def run_realtime(
+    args,
+    synth,
+    midi_input,
+    device,
+    out_rate,
+    resampler,
+    seconds: float,
+    initial_wav_path=None,
+    key_source=None,
+):
+    frames_target = int(round(seconds * SAMPLE_RATE)) if seconds and seconds > 0 else None
     hold_blocks = int(round(args.hold * SAMPLE_RATE / 256))
     note_off_sent = False
-    t_start = time.monotonic()
+    live_midi = midi_input is not None and not args.test_note
+    key_source = key_source or poll_console_keys
+    wav_logger = WavLogController()
+    if initial_wav_path is not None:
+        wav_logger.start(initial_wav_path)
+
+    stream = None
+    if device is not None:
+        import sounddevice as sd
+
+        try:
+            stream = sd.OutputStream(
+                device=device,
+                samplerate=out_rate,
+                channels=2,
+                dtype="int16",
+                blocksize=0,
+                latency="low",
+            )
+            stream.start()
+        except Exception as exc:
+            if initial_wav_path is not None or args.wav:
+                print(
+                    f"Audio output unavailable ({exc}); continuing without audio output.",
+                    file=sys.stderr,
+                )
+                stream = None
+            else:
+                print(f"Audio output error: {exc}", file=sys.stderr)
+                wav_logger.close()
+                return 2
+
+    start = time.monotonic()
+    i = 0
     try:
-        with sd.OutputStream(
-            device=device,
-            samplerate=out_rate,
-            channels=2,
-            dtype="int16",
-            blocksize=0,
-            latency="low",
-        ) as stream:
-            i = 0
-            while True:
-                if blocks is not None and i >= blocks:
+        while True:
+            if frames_target is not None and i * 256 >= frames_target:
+                break
+            try:
+                keys = key_source() or ()
+                for ch in keys:
+                    if ch == "\x03":
+                        raise KeyboardInterrupt
+                    if ch in ("w", "W"):
+                        wav_logger.toggle()
+            except KeyboardInterrupt:
+                raise
+            except Exception:
+                pass
+            if args.test_note:
+                if i == 0:
+                    send_test_note_on(synth, args)
+                if not note_off_sent and i >= hold_blocks:
+                    send_test_note_off(synth, args)
+                    note_off_sent = True
+            elif midi_input:
+                for msg in midi_input.drain():
+                    synth.send_midi(msg)
+            raw = synth.render_block()
+            block = np.frombuffer(raw, dtype="<i2").reshape(-1, 2)
+            if frames_target is not None:
+                remaining = frames_target - i * 256
+                if remaining <= 0:
                     break
-                if args.test_note:
-                    if i == 0:
-                        send_test_note_on(synth, args)
-                    if not note_off_sent and i >= hold_blocks:
-                        send_test_note_off(synth, args)
-                        note_off_sent = True
-                elif midi_input:
-                    for msg in midi_input.drain():
-                        synth.send_midi(msg)
-                raw = synth.render_block()
-                block = np.frombuffer(raw, dtype="<i2").reshape(-1, 2)
-                if resampler is not None:
-                    block = resampler.process(block.astype(np.float32))
-                stream.write(block)
-                i += 1
+                if remaining < 256:
+                    block = block[:remaining]
+            wav_logger.write(block)
+            out_block = block
+            if resampler is not None and stream is not None:
+                out_block = resampler.process(block.astype(np.float32))
+            if stream is not None:
+                stream.write(out_block)
+            if stream is not None or live_midi:
+                target = start + (i + 1) * 256 / SAMPLE_RATE
+                delay = target - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+            i += 1
     except KeyboardInterrupt:
         print("\nStopped.", file=sys.stderr)
+    finally:
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+        wav_logger.close()
     return 0
 
 

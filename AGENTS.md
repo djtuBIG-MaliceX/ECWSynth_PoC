@@ -1,6 +1,6 @@
 # AGENTS.md — Creative S/W Synth POC internals
 
-Purpose: run the real Creative AudioPCI VxD software synthesizer (`CTAUD9X.VXD`) in Unicorn and expose it as a MIDI-input/WAV-or-realtime-output CLI. The driver itself loads and parses ECW banks. Do not add a separate ECW parser unless explicitly replacing the driver path.
+Purpose: run the real Creative AudioPCI VxD software synthesizer (`CTAUD9X.VXD`) in Unicorn and expose it as a MIDI-input/MIDI-file/WAV-or-realtime-output CLI. The driver itself loads and parses ECW banks. Do not add a separate ECW parser unless explicitly replacing the driver path.
 
 ## Mental model
 
@@ -13,8 +13,9 @@ Two layers:
      - `CreativeSynth.send_midi(mim_data_dword)`
      - `CreativeSynth.render_block() -> 1024 bytes` (256 stereo int16 frames at 22050 Hz)
 2. **`synth_cli.py` — host application**
-   - WinMM MIDI input (`winmidi.py`).
-   - Realtime sounddevice output or WAV capture.
+   - WinMM MIDI input (`winmidi.py`) or offline Standard MIDI File input (`mido`).
+   - Realtime sounddevice output, optional simultaneous WAV recording, and keyboard `W` toggle for auto-numbered WAV logging.
+   - Offline MIDI-file-to-WAV rendering.
    - Linear resampling fallback when output device rejects 22050 Hz.
 
 The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a driver audio block of **256 frames = 1024 bytes**. The emulated render path currently renders mono-synth content identically to both channels (observed L==R), matching the driver buffer.
@@ -23,13 +24,13 @@ The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a 
 
 | File | Key landmarks |
 |---|---|
-| `synth_engine.py` | Constants lines 29–44; `Emu.__init__` 48; `call` 177; `detect_call_arg_bytes` 208; `on_stub` 276; `on_intr` 525; `CreativeSynth` 618; boot in `__init__` 619–699 |
-| `synth_cli.py` | `build_parser` (usage/help groups and examples); `main`; WAV renderer `run_wav`; realtime renderer `run_realtime`; resampler class |
-| `winmidi.py` | WinMM bindings 39–58; `WinMidiInput` 72; `select_midi_input` 130 |
+| `synth_engine.py` | Constants at top; `Emu` 54 (`call` 184, `detect_call_arg_bytes` 215, `on_stub` 283, `on_intr` 530); `CreativeSynth` 623 (boot in `__init__`) |
+| `synth_cli.py` | `next_output_wav_path` 163; `WavRecorder` 177; `WavLogController` 209; `poll_console_keys` 254; `load_midi_events` 299; `build_parser` 346; `main` 503; `run_midi_file` 613; `run_realtime` 664; `LinearResampler` 139 |
+| `winmidi.py` | WinMM bindings; `WinMidiInput` 72; `select_midi_input` 130 |
 | `le_image.py` | LE/MZ loader + relocation/fixup application (`load_le(vxd_path, BASE)`) |
 | `driver/CTAUD9X.VXD` | Bundled VxD image; default target for the emulator. |
 | `driver/DEFAULT.ECW` | Bundled default ECW bank loaded by the driver. |
-| `pyproject.toml` | Project metadata/dependencies (`capstone`, `numpy`, `sounddevice`, `unicorn`); `[tool.uv] package = false` so uv treats it as a virtual project. |
+| `pyproject.toml` | Project metadata/dependencies (`capstone`, `mido`, `numpy`, `sounddevice`, `unicorn`); `[tool.uv] package = false` so uv treats it as a virtual project. |
 | `uv.lock` | uv lockfile for the dependency graph. |
 
 `synth_engine.py` defines the default asset paths relative to the script:
@@ -213,7 +214,7 @@ WinMM MIM_DATA param1 (little-endian: status | data1<<8 | data2<<16)
   → FUN_0004EF40                         [status dispatch]
 ```
 
-`WinMidiInput` callback pushes `int(param1) & 0xFFFFFFFF` into a deque; `run_realtime`/`run_wav` drain it each audio block and call `synth.send_midi(msg)`.
+`WinMidiInput` callback pushes `int(param1) & 0xFFFFFFFF` into a deque; `run_realtime` drains it each audio block and calls `synth.send_midi(msg)`. For `--midi-file`, `load_midi_events()` uses `mido` to convert channel messages to the same dword form and schedules them by frame position during offline rendering.
 
 Long MIDI (`MIM_LONGDATA`) and SysEx are intentionally not in the POC path. `FUN_000311D0` exists at port `+0x14` if you later trace long-message structure handling.
 
@@ -266,14 +267,18 @@ Observed on the development machine:
   - `midiInGetNumDevs`, `midiInGetDevCapsW`, `midiInOpen` with `CALLBACK_FUNCTION`, `midiInStart`, `midiInStop`, `midiInReset`, `midiInClose`.
   - Callback enqueues only `MIM_DATA`.
 - `synth_cli.py`:
-  - At import time, `_ensure_local_venv()` checks for `numpy`, `sounddevice`, `unicorn`, and `capstone`; if any are missing and `.venv\Scripts\python.exe` exists beside the script, it re-runs the script under that interpreter (on Windows via `subprocess.call` so stdout/exit codes/Ctrl+C are preserved; `os.execv` elsewhere). This prevents `ModuleNotFoundError` when run with system `python`, and also works with a `.venv` created by `uv sync`/`uv run`.
+  - At import time, `_ensure_local_venv()` checks for `numpy`, `sounddevice`, `unicorn`, `capstone`, and `mido`; if any are missing and `.venv\Scripts\python.exe` exists beside the script, it re-runs the script under that interpreter (on Windows via `subprocess.call` so stdout/exit codes/Ctrl+C are preserved; `os.execv` elsewhere). This prevents `ModuleNotFoundError` when run with system `python`, and also works with a `.venv` created by `uv sync`/`uv run`.
   - `build_parser()` defines the full `--help`/`--usage` prompt with grouped options and examples; `-?` and `/?` are normalized to `--help` in `main`.
   - Invoking `synth_cli.py` with no arguments prints the help/usage prompt and exits 0. `--run` starts playback with automatic/default device selection (needed because no-arg invocation no longer starts the synth).
   - `select_midi_input(spec=0)`: numeric 0-based WinMM index or case-insensitive substring; default `0` (no special `loopMIDI` preference). Out-of-range errors point to `--list-devices`.
   - `list_audio_outputs()`: filters sounddevice devices to stereo outputs (`max_output_channels >= 2`) and assigns a logical 0-based index to each; returns tuples `(logical_index, sounddevice_device_id, name, samplerate, is_system_default)`. `print_devices()` displays these 0-based indices.
   - `select_audio_output(spec=0)`: accepts the logical 0-based index from `list_audio_outputs()` (default `0`) or a name substring, and returns `(sounddevice_device_id, name)`. Do not confuse the displayed logical index with sounddevice's raw device id.
   - `choose_output_rate`: tries 22,050 Hz first, then 48k/44.1k/96k, then device default; if chosen rate != 22050, `LinearResampler` linearly interpolates stereo frames.
-  - `run_wav`: when using live MIDI without `--test-note`, sleeps to real-time pace (`time.monotonic` target per 256-frame block) so incoming MIDI lands in the selected recording window. Do not remove this pacing; without it a 3-second WAV render finishes in ~0.25 s and misses live MIDI entirely.
+  - `next_output_wav_path(directory=None, now=None)`: finds existing `ecwsynth_output_YYYYMMDD_N.wav` files in cwd, takes the maximum numeric `N`, returns `N+1`. Date is local `datetime.now()` formatted `%Y%m%d`.
+  - `WavRecorder`: streaming stereo int16/22,050 Hz WAV writer; `WavLogController` tracks the active recorder and `toggle()` stops or starts a new auto-numbered file. `run_realtime` writes the native (pre-resample) block to the active recorder and closes it in `finally`, including on `Ctrl+C`.
+  - `poll_console_keys()`: non-blocking `msvcrt.kbhit/getwch` on Windows (POSIX fallback via `select`), returning pending characters. `W`/`w` toggles WAV logging; `\x03` raises `KeyboardInterrupt`. Keep key polling non-blocking; do not use `input()`.
+  - `run_realtime`: opens an `OutputStream` when audio is enabled, writes each block, and maintains real-time pacing using `time.monotonic` for stream/live-MIDI modes. Live WAV capture without audio (`--no-audio`) still paces via `live_midi`; do not remove this pacing or incoming MIDI lands in the wrong recording window. With `--wav`, audio setup failures warn and continue WAV-only.
+  - `load_midi_events(path)`: uses `mido` to merge tracks, track tempo changes with `mido.tick2second`, convert channel messages to the driver dword format, and schedule events at 22,050 Hz frame positions. SysEx/unsupported messages are skipped and counted. `run_midi_file` renders offline in 256-frame blocks; duration is MIDI length + `--tail`, or exact `--seconds` if supplied. `--midi-file` requires `--wav` and cannot be combined with `--test-note`.
   - Test note schedule: note-on at block 0; note-off after `hold_blocks = round(hold * 22050 / 256)` blocks.
 
 ## Verification checklist
@@ -282,7 +287,7 @@ Run from `swsynth_poc/` with `.venv\Scripts\python.exe`:
 
 ```powershell
 # 1. Quick offline render: must be 2ch/22050Hz, nonzero peak, note decays after hold
-.venv\Scripts\python.exe synth_cli.py --wav out.wav --test-note --seconds 1.2 --note 60 --velocity 110
+.venv\Scripts\python.exe synth_cli.py --wav out.wav --test-note --seconds 1.2 --note 60 --velocity 110 --no-audio
 
 # 2. Realtime audio default output: exit code 0
 .venv\Scripts\python.exe synth_cli.py --test-note --seconds 0.8 --note 62
@@ -292,19 +297,22 @@ Run from `swsynth_poc/` with `.venv\Scripts\python.exe`:
 
 # 4. Device enumeration
 .venv\Scripts\python.exe synth_cli.py --list-devices
+
+# 5. Offline MIDI-file render (requires a .mid file; duration = file length + tail)
+.venv\Scripts\python.exe synth_cli.py --wav song.wav --midi-file song.mid --no-audio
 ```
 
 Live MIDI smoke test (loopMIDI):
 
 ```powershell
-# Terminal 1: capture 3s of live MIDI to WAV
-.venv\Scripts\python.exe synth_cli.py --wav midi_live.wav --seconds 3 --midi "loopMIDI Port"
+# Terminal 1: capture 3s of live MIDI to WAV (add --no-audio for capture-only)
+.venv\Scripts\python.exe synth_cli.py --wav midi_live.wav --seconds 3 --midi 4 --no-audio
 
 # Terminal 2: send a note through WinMM loopMIDI output after CLI is ready
 # (Use a MIDI tool or ctypes midiOutOpen/midiOutShortMsg on loopMIDI Port)
 ```
 
-A successful live capture has nonzero PCM starting after the note-on and decaying after note-off (previously observed peak ~4236, nonzero region inside the 3 s file).
+A successful live capture has nonzero PCM starting after the note-on and decaying after note-off (previously observed peak ~4236, nonzero region inside the 3 s file). For the keyboard toggle path, run `synth_cli.py --run` in a real console and press `W`; the auto file appears in the current working directory (`ecwsynth_output_YYYYMMDD_N.wav`) and is finalized when `W` is pressed again or Ctrl+C is sent.
 
 ## Extension guidance
 
