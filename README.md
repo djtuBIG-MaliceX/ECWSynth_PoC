@@ -72,7 +72,7 @@ Debian/Ubuntu may also need PortAudio and ALSA/JACK development headers if `pyth
 Optional: build only the 32-bit native worker for the Python CLI (this does not build the C++ CLI or VST2 DLL):
 
 ```bash
-# Windows (MSYS2 MinGW32 shell)
+# Run from the MSYS2 MinGW 32-bit shell (or another MinGW-w64 i686 environment)
 cd native
 cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
@@ -105,23 +105,12 @@ By default, `--midi` and `--audio` both use numeric index `0` into the currently
 
 ### C++ CLI and VST2 DLL
 
-The root `CMakeLists.txt` builds the C++ CLI and VST2 DLL. Quick 32-bit Windows build:
+The root `CMakeLists.txt` builds the C++ CLI and VST2 DLL. On Windows these commands use the **MSYS2 MinGW-w64** toolchains: run the 32-bit build from the **MSYS2 MinGW 32-bit** shell (`mingw32\bin` on `PATH`) and the 64-bit build from the **MSYS2 MinGW 64-bit** shell (`mingw64\bin` on `PATH`). The explicit `i686-w64-mingw32-*` / `x86_64-w64-mingw32-*` compiler names also work with another MinGW-w64 distribution or cross-toolchain. `MinGW Makefiles` selects `mingw32-make`; no MSYS runtime is linked into the output.
+
+Recommended 32-bit Windows build (also builds the native worker for Python):
 
 ```bash
-cmake -S . -B build-win32 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ \
-  -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc
-cmake --build build-win32 -j4
-```
-
-This produces `build-win32/bin/ecwsynth.exe`, `build-win32/bin/ECWSynth.dll`, and `native/bin/ecwsynth-worker.exe`. See the **C++ CLI and VST2 DLL** section below for the full 64-bit/POSIX build matrix, examples, options, config, and VST2 details.
-
-## C++ CLI and VST2 DLL
-
-The root `CMakeLists.txt` builds the C++ host. Use MinGW-w64 i686 for the recommended 32-bit Windows build:
-
-```bash
-# 32-bit Windows: direct-linked CLI + 32-bit VST2 DLL + native worker for Python
+# 32-bit Windows: direct-linked CLI + 32-bit VST2 DLL + native worker
 cmake -S . -B build-win32 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ \
   -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc
@@ -143,13 +132,19 @@ cmake -S . -B build-win64 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-win64 -j4
 ```
 
-Linux/macOS builds are supported for the CLI (the VST2 target is Windows-only). On POSIX the 32-bit worker runs under Wine (`wine`/`wine64`) and uses the same native core (preferred canonical addresses for the first instance, with relocatable arbitrary mappings on collision or additional instances):
+Linux/macOS builds are supported for the CLI (the VST2 target is Windows-only). On POSIX the 32-bit worker runs under Wine (`wine`/`wine64`) and uses the same native core:
 
 ```bash
 # Debian/Ubuntu may need libasound2-dev for live ALSA audio/MIDI
 cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
 cmake --build build-linux -j4
 ```
+
+See the **C++ CLI and VST2 usage** section below for examples, options, config, and VST2 details.
+
+## C++ CLI and VST2 usage
+
+Build steps are in **Quick start** above.
 
 C++ CLI examples:
 
@@ -396,7 +391,7 @@ $env:ECWSYNTH_NATIVE_WORKER = "C:\does\not\exist\ecwsynth-worker.exe"
 Linux notes:
 
 - Offline rendering (`--wav`, `--test-note`, and `--midi-file`) works without a sound card: the Python CLI uses Python/Unicorn/numpy or the native worker, while the C++ CLI uses the native worker under Wine.
-- On Linux/macOS, the 32-bit worker requires Wine (`wine` or `wine64`) and a worker binary built for 32-bit Windows. The Python CLI can use Unicorn instead (`--engine unicorn`, or `auto` fallback); the Linux/macOS C++ CLI uses the worker and has no Unicorn fallback, so it fails if Wine or the worker is unavailable. To cross-compile the worker, configure `native/` with `-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc`.
+- On Linux/macOS, the 32-bit worker requires Wine (`wine` or `wine64`) and a worker binary built for 32-bit Windows. The Python CLI can use Unicorn instead (`--engine unicorn`, or `auto` fallback); the Linux/macOS C++ CLI uses the worker and has no Unicorn fallback, so it fails if Wine or the worker is unavailable. To cross-compile the worker with the MinGW-w64 i686 cross-toolchain (e.g. `g++-mingw-w64-i686` on Debian/Ubuntu), configure `native/` with `-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc`.
 - Verified in Debian 13 WSL with Wine 10 and a WSL-cross-compiled worker: VxD/WDM native output, effects, and the 8 MB ECW bank are byte-identical to the Windows native worker and Unicorn path.
 - Python CLI live MIDI uses RtMidi with ALSA by default; a JACK build can also be used when the installed `python-rtmidi` package exposes it, with backend probing choosing an API with available ports. The C++ CLI uses the ALSA sequencer directly.
 - If ALSA reports `open /dev/snd/seq failed`, the system has no ALSA sequencer endpoint. Enable/load ALSA sequencing, use JACK/virtual MIDI, or test with `--test-note`/`--midi-file` first.
