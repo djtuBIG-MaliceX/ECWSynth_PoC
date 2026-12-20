@@ -11,9 +11,9 @@ enum class DriverKind {
     wdm,
 };
 
-// Native 32-bit execution of the Creative ECW software synthesizer.
-// One Synth instance owns the process-wide mapped driver image (base 0x10000);
-// run one worker process per instance for isolation.
+// Native execution of the Creative ECW software synthesizer.
+// DriverKind::vxd runs the compile-time CTAUD9X.VXD reconstruction (no driver
+// image is loaded); DriverKind::wdm maps and executes CTAUD2K.SYS at runtime.
 class Synth {
 public:
     Synth(DriverKind kind, const std::filesystem::path& driverPath,

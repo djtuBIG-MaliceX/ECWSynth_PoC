@@ -15,9 +15,14 @@ set(ECW_NATIVE_COMMON_OPTIONS -O2 -mstackrealign -fno-omit-frame-pointer)
 add_library(ecw_synth_core STATIC
     src/image_loader.cpp
     src/synth_core.cpp
+    src/vxd_compiled.cpp
     src/x86_helpers.S
 )
 target_include_directories(ecw_synth_core PUBLIC src)
+# The original VxD renderer runs the x87 unit in 24-bit (single) precision;
+# SSE matches that per-operation rounding and avoids 80-bit x87 drift.
+set_source_files_properties(src/vxd_compiled.cpp PROPERTIES COMPILE_OPTIONS "-msse2;-mfpmath=sse")
+
 target_compile_options(ecw_synth_core PRIVATE ${ECW_NATIVE_COMMON_OPTIONS})
 
 add_executable(ecwsynth-worker

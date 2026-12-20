@@ -88,7 +88,7 @@ class NativeSynth(CreativeSynth):
             driver_path = DEFAULT_VXD if kind == "vxd" else DEFAULT_WDM
         if ecw_path is None:
             ecw_path = DEFAULT_ECW
-        if not os.path.exists(driver_path):
+        if kind != "vxd" and not os.path.exists(driver_path):
             raise FileNotFoundError(f"driver not found: {driver_path}")
         if not os.path.exists(ecw_path):
             raise FileNotFoundError(f"ECW bank not found: {ecw_path}")

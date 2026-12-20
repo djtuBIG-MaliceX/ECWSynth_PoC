@@ -474,7 +474,8 @@ int runCli(int argc, char** argv)
         : resolveDefaultAsset("driver/DEFAULT.ECW");
     const bool wdm = options.driver == "wdm";
     const auto driverPath = wdm ? wdmPath : vxdPath;
-    const auto driverLabel = baseName(pathToString(driverPath));
+    const auto driverLabel = wdm ? baseName(pathToString(driverPath))
+                                 : std::string("compiled CTAUD9X synth");
 
     std::unique_ptr<SynthHost> synth;
     try {

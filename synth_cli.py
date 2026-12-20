@@ -535,7 +535,10 @@ Examples:
         "--vxd",
         default=DEFAULT_VXD,
         metavar="PATH",
-        help=f"Path to CTAUD9X.VXD when --driver vxd (default: {DEFAULT_VXD})",
+        help=(
+            "Path to CTAUD9X.VXD for Unicorn VxD emulation; ignored by the "
+            f"native compiled VxD engine (default: {DEFAULT_VXD})"
+        ),
     )
     driver.add_argument(
         "--wdm",
@@ -756,7 +759,10 @@ def main(argv=None):
             synth_cls = NativeCreativeWdmSynth if engine == "native" else CreativeWdmSynth
             driver_path = args.wdm
         else:
-            driver_label = os.path.basename(args.vxd) or "CTAUD9X.VXD"
+            driver_label = (
+                "compiled CTAUD9X synth" if engine == "native"
+                else (os.path.basename(args.vxd) or "CTAUD9X.VXD")
+            )
             synth_cls = NativeCreativeSynth if engine == "native" else CreativeSynth
             driver_path = args.vxd
         print(f"Loading {driver_label} ({engine}) and ECW bank...", file=sys.stderr)

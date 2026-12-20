@@ -21,9 +21,14 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     add_library(ecw_synth_core STATIC
         native/src/image_loader.cpp
         native/src/synth_core.cpp
+        native/src/vxd_compiled.cpp
         native/src/x86_helpers.S
     )
     target_include_directories(ecw_synth_core PUBLIC native/src)
+    # The original VxD renderer runs the x87 unit in 24-bit (single) precision;
+    # SSE matches that per-operation rounding and avoids 80-bit x87 drift.
+    set_source_files_properties(native/src/vxd_compiled.cpp PROPERTIES
+        COMPILE_OPTIONS "-msse2;-mfpmath=sse")
     target_compile_options(ecw_synth_core PRIVATE ${ECW_NATIVE_OPTIONS})
 
     add_executable(ecwsynth-worker native/src/worker_main.cpp)

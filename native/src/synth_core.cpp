@@ -1,5 +1,6 @@
 #include "ecw_synth.h"
 #include "image_loader.h"
+#include "vxd_compiled.h"
 
 #include <windows.h>
 
@@ -406,6 +407,8 @@ public:
     std::uint32_t nextHandle = 0x1000;
     std::uint32_t nextFh = 0x5000;
     std::unordered_map<std::uint32_t, FileEntry> files;
+
+    std::unique_ptr<CompiledVxdSynth> compiled;
 
     bool instanceCounted = false;
     bool preferCanonicalBase = false;
@@ -1187,10 +1190,16 @@ SynthImpl::SynthImpl(DriverKind driverKind,
     , driverDir(driverPath.parent_path())
 {
     std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
-    if (!std::filesystem::exists(driverPath))
-        throw std::runtime_error("driver not found: " + driverPath.string());
     if (!std::filesystem::exists(ecwPath))
         throw std::runtime_error("ECW bank not found: " + ecwPath.string());
+    if (kind == DriverKind::vxd) {
+        // The CTAUD9X.VXD synth path is compiled directly from the
+        // decompilation; it does not load or execute the driver image.
+        compiled = std::make_unique<CompiledVxdSynth>(ecwPath);
+        return;
+    }
+    if (!std::filesystem::exists(driverPath))
+        throw std::runtime_error("driver not found: " + driverPath.string());
 
     preferCanonicalBase = gSynthInstanceCount == 0;
     ++gSynthInstanceCount;
@@ -1236,6 +1245,7 @@ SynthImpl::~SynthImpl()
 
 void SynthImpl::cleanup() noexcept
 {
+    compiled.reset();
     if (exceptionHandler != nullptr) {
         RemoveVectoredExceptionHandler(exceptionHandler);
         exceptionHandler = nullptr;
@@ -1255,6 +1265,10 @@ void SynthImpl::cleanup() noexcept
 void SynthImpl::sendMidi(std::uint32_t dword)
 {
     std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
+    if (compiled) {
+        compiled->sendMidi(dword);
+        return;
+    }
     ActiveGuard active(this);
     if (kind == DriverKind::vxd) {
         using SendFn = std::uint32_t(__stdcall*)(
@@ -1270,9 +1284,15 @@ void SynthImpl::sendMidi(std::uint32_t dword)
 
 void SynthImpl::renderBlock(std::int16_t* outFrames)
 {
-    if (outFrames == nullptr || buffer == 0 || halfBytes != kBlockBytes)
+    if (outFrames == nullptr)
         throw std::runtime_error("native synth output buffer not initialized");
     std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
+    if (compiled) {
+        compiled->renderBlock(outFrames);
+        return;
+    }
+    if (buffer == 0 || halfBytes != kBlockBytes)
+        throw std::runtime_error("native synth output buffer not initialized");
     ActiveGuard active(this);
     if (kind == DriverKind::vxd) {
         using RenderFn = std::uint32_t(__stdcall*)(std::uint32_t);
@@ -1288,17 +1308,23 @@ void SynthImpl::renderBlock(std::int16_t* outFrames)
 
 void SynthImpl::setEffectsFlags(std::uint32_t flags)
 {
+    std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
+    if (compiled) {
+        compiled->setEffectsFlags(flags);
+        return;
+    }
     if (flagsPtr == 0)
         throw std::runtime_error("native renderer flags pointer not initialized");
-    std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
     writeMem32(flagsPtr, flags);
 }
 
 std::uint32_t SynthImpl::effectsFlags() const
 {
+    std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
+    if (compiled)
+        return compiled->effectsFlags();
     if (flagsPtr == 0)
         throw std::runtime_error("native renderer flags pointer not initialized");
-    std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
     return readMem32(flagsPtr);
 }
 
