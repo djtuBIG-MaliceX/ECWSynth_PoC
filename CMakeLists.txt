@@ -43,6 +43,7 @@ endif()
 set(ECW_CLI_SOURCES
     cpp/src/cli_main.cpp
     cpp/src/cli_options.cpp
+    cpp/src/config.cpp
     cpp/src/platform.cpp
     cpp/src/synth_backend.cpp
     cpp/src/synth_host.cpp
@@ -104,8 +105,11 @@ else()
 endif()
 
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
-    add_library(ecwsynth-vst2 MODULE cpp/vst2/plugin.cpp)
-    target_include_directories(ecwsynth-vst2 PRIVATE cpp/vst2 native/src)
+    add_library(ecwsynth-vst2 MODULE cpp/vst2/plugin.cpp
+        cpp/src/config.cpp
+        cpp/src/platform.cpp
+    )
+    target_include_directories(ecwsynth-vst2 PRIVATE cpp/vst2 cpp/src native/src)
     target_link_libraries(ecwsynth-vst2 PRIVATE ecw_synth_core)
     target_compile_options(ecwsynth-vst2 PRIVATE ${ECW_NATIVE_OPTIONS})
     target_link_options(ecwsynth-vst2 PRIVATE

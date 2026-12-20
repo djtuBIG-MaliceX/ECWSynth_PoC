@@ -19,6 +19,7 @@ struct Options {
     std::vector<std::string> sysex;
     std::string audio = "0";
     std::optional<int> samplerate;
+    int prebuffer_ms = 100;
     std::optional<std::string> wav;
     bool no_audio = false;
 

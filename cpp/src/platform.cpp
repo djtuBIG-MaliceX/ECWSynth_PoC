@@ -62,7 +62,43 @@ std::filesystem::path executableDirectory()
     return std::filesystem::current_path(ec);
 }
 
+std::filesystem::path libraryDirectory(const void* address)
+{
+#if defined(_WIN32)
+    if (address != nullptr) {
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(address), &module)
+            && module != nullptr) {
+            std::wstring buffer(MAX_PATH, L'\0');
+            for (;;) {
+                const DWORD size = GetModuleFileNameW(
+                    module, buffer.data(), static_cast<DWORD>(buffer.size()));
+                if (size == 0)
+                    break;
+                if (size < buffer.size()) {
+                    buffer.resize(size);
+                    return std::filesystem::path(buffer).parent_path();
+                }
+                buffer.resize(buffer.size() * 2);
+            }
+        }
+    }
+#else
+    (void)address;
+#endif
+    return executableDirectory();
+}
+
 std::vector<std::filesystem::path> searchRoots()
+{
+    return searchRoots(executableDirectory());
+}
+
+std::vector<std::filesystem::path> searchRoots(
+    const std::filesystem::path& primaryDirectory)
 {
     std::vector<std::filesystem::path> roots;
     auto add = [&](const std::filesystem::path& path) {
@@ -75,10 +111,7 @@ std::vector<std::filesystem::path> searchRoots()
         roots.push_back(path);
     };
 
-    std::error_code ec;
-    add(std::filesystem::current_path(ec));
-
-    std::filesystem::path directory = executableDirectory();
+    std::filesystem::path directory = primaryDirectory;
     for (int i = 0; i <= 5 && !directory.empty(); ++i) {
         add(directory);
         const auto parent = directory.parent_path();
@@ -86,11 +119,21 @@ std::vector<std::filesystem::path> searchRoots()
             break;
         directory = parent;
     }
+
+    std::error_code ec;
+    add(std::filesystem::current_path(ec));
     return roots;
 }
 
 std::optional<std::filesystem::path> findRelativeFile(
     const std::filesystem::path& relative)
+{
+    return findRelativeFile(relative, executableDirectory());
+}
+
+std::optional<std::filesystem::path> findRelativeFile(
+    const std::filesystem::path& relative,
+    const std::filesystem::path& primaryDirectory)
 {
     if (relative.is_absolute()) {
         std::error_code ec;
@@ -98,7 +141,7 @@ std::optional<std::filesystem::path> findRelativeFile(
             return relative;
         return std::nullopt;
     }
-    for (const auto& root : searchRoots()) {
+    for (const auto& root : searchRoots(primaryDirectory)) {
         const auto candidate = root / relative;
         std::error_code ec;
         if (std::filesystem::is_regular_file(candidate, ec))

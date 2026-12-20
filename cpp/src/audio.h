@@ -30,7 +30,7 @@ public:
 
 std::unique_ptr<AudioStream> openAudioStream(
     const AudioDevice& device, std::optional<int> requestedRate,
-    int& actualRate, std::string& error);
+    int& actualRate, std::string& error, int prebufferMs = 100);
 
 // Mirrors the Python LinearResampler used for non-22050 Hz device rates.
 class LinearResampler {

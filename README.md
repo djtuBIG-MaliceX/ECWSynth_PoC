@@ -118,16 +118,19 @@ C++ CLI examples:
 ./build-win32/bin/ecwsynth.exe --run --midi "loopMIDI Port" --reverb 2 --chorus 1
 ```
 
-The C++ CLI accepts the same main options as the Python CLI (`--driver`, `--vxd`, `--wdm`, `--ecw`, `--wav`, `--midi-file`, `--tail`, `--test-note`, `--note`, `--velocity`, `--hold`, `--seconds`, `--reverb`, `--chorus`, `--spatial`, `--samplerate`, `--no-audio`, `--midi`, `--audio`, `--sysex`, `--run`, `--list-devices`). `--engine auto|native` selects native; `--engine unicorn` is Python-only and is rejected by the C++ CLI.
+The C++ CLI accepts the same main options as the Python CLI (`--driver`, `--vxd`, `--wdm`, `--ecw`, `--wav`, `--midi-file`, `--tail`, `--test-note`, `--note`, `--velocity`, `--hold`, `--seconds`, `--reverb`, `--chorus`, `--spatial`, `--samplerate`, `--prebuffer-ms`, `--no-audio`, `--midi`, `--audio`, `--sysex`, `--run`, `--list-devices`). `--engine auto|native` selects native; `--engine unicorn` is Python-only and is a no-op for C++ builds (they always use the native engine). Realtime waveOut playback prebuffers `--prebuffer-ms` milliseconds (default 100) before starting and uses a 1 ms timer period to avoid 22050 Hz underruns.
+
+Both the CLI and VST2 DLL resolve `driver/` assets (and `config.ini`) relative to the executable/DLL directory and its ancestors first, then the current working directory as a fallback. `config.ini` supplies defaults; CLI options override it (VST2 environment variables `ECWSYNTH_*` override it). Supported keys: `driver=vxd|wdm`, `engine=auto|native|unicorn` (`unicorn` is a no-op for all C++ builds; only the Python CLI uses Unicorn), `vxd=`, `wdm=`, `ecw=`, `midi_backend=`, `midi=`, `audio=`, `samplerate=`, `prebuffer_ms=`, `reverb=0..3`, `chorus=0..3`, `spatial=0..3`, and for the VST `gain=0..100` (percent). Relative paths in `config.ini` resolve from the config file's directory. `ECWSYNTH_CONFIG` can point at an explicit config file.
 
 ### VST2 DLL (`ECWSynth.dll`)
 
 - 32-bit Windows VST 2.4 instrument (`VSTPluginMain` export, no editor UI).
 - Uses the real Creative driver directly in-process; no worker or Unicorn dependency in the 32-bit DLL.
-- Default bank/driver lookup searches `driver/` relative to the current directory and ancestors of the DLL, so keeping `ECWSynth.dll` in or below the project tree works. Override with:
+- Default bank/driver lookup searches `driver/` relative to `ECWSynth.dll` and its ancestors first, then the current directory as a fallback (shared resolver with the CLI). Override with `config.ini` next to the DLL or:
   - `ECWSYNTH_DRIVER=vxd|wdm` (default `vxd`)
   - `ECWSYNTH_VXD`, `ECWSYNTH_WDM`, `ECWSYNTH_ECW`
-- Parameters: `Reverb` (0..3), `Chorus` (0..3), `Spatial` (0..3), `Gain` (0..1 linear). Chunk save/restore stores these parameters. MIDI input is accepted via `processEvents` (short channel messages and GM reset SysEx); the host must be a synth host (`isSynth`, 16 MIDI input channels, 2 float outputs).
+  - `ECWSYNTH_CONFIG` (explicit config.ini path)
+- Parameters: `Reverb` (0..3), `Chorus` (0..3), `Spatial` (0..3), `Gain` (0..1 linear). Chunk save/restore stores these parameters. `config.ini` initializes these parameters (and `samplerate` as the initial host-rate fallback) for hosts without a UI; `engine=unicorn` is a no-op for C++ builds. MIDI input is accepted via `processEvents` (short channel messages and GM reset SysEx); the host must be a synth host (`isSynth`, 16 MIDI input channels, 2 float outputs).
 - The synthetic sample rate is resampled from 22,050 Hz to the host rate set via `effSetSampleRate`.
 - VST2 currently supports one in-process synth instance per host process because the native driver image/arena use fixed addresses. A second simultaneous instance needs a worker/process architecture (future work).
 

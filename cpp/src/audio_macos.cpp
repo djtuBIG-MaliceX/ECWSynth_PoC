@@ -281,8 +281,9 @@ bool selectAudioDevice(const std::string& spec, AudioDevice& out,
 
 std::unique_ptr<AudioStream> openAudioStream(
     const AudioDevice& device, std::optional<int> requestedRate,
-    int& actualRate, std::string& error)
+    int& actualRate, std::string& error, int prebufferMs)
 {
+    (void)prebufferMs;
     (void)device;
     std::vector<int> rates;
     if (requestedRate)

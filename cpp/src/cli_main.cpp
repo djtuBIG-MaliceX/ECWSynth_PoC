@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "cli_options.h"
+#include "config.h"
 #include "midi_in.h"
 #include "platform.h"
 #include "smf.h"
@@ -23,6 +24,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <mmsystem.h>
 #include <conio.h>
 #else
 #include <sys/select.h>
@@ -39,6 +41,26 @@ void signalHandler(int)
 {
     g_interrupted = 1;
 }
+
+#if defined(_WIN32)
+class HighResolutionTimer {
+public:
+    HighResolutionTimer()
+    {
+        if (timeBeginPeriod(1) == TIMERR_NOERROR)
+            active_ = true;
+    }
+
+    ~HighResolutionTimer()
+    {
+        if (active_)
+            timeEndPeriod(1);
+    }
+
+private:
+    bool active_ = false;
+};
+#endif
 
 class ConsoleKeys {
 public:
@@ -118,6 +140,36 @@ std::filesystem::path resolveDefaultAsset(
     if (const auto found = findRelativeFile(relative))
         return *found;
     return relative;
+}
+
+void applyConfig(const Config& config, Options& options)
+{
+    if (config.driver)
+        options.driver = *config.driver;
+    if (config.engine)
+        options.engine = *config.engine;
+    if (config.vxd)
+        options.vxd = pathToString(resolveConfigPath(config, *config.vxd));
+    if (config.wdm)
+        options.wdm = pathToString(resolveConfigPath(config, *config.wdm));
+    if (config.ecw)
+        options.ecw = pathToString(resolveConfigPath(config, *config.ecw));
+    if (config.midi_backend)
+        options.midi_backend = *config.midi_backend;
+    if (config.midi)
+        options.midi = *config.midi;
+    if (config.audio)
+        options.audio = *config.audio;
+    if (config.samplerate)
+        options.samplerate = *config.samplerate;
+    if (config.prebuffer_ms)
+        options.prebuffer_ms = *config.prebuffer_ms;
+    if (config.reverb)
+        options.reverb = *config.reverb;
+    if (config.chorus)
+        options.chorus = *config.chorus;
+    if (config.spatial)
+        options.spatial = *config.spatial;
 }
 
 void printDevices()
@@ -229,6 +281,11 @@ int runRealtime(const Options& options, SynthHost& synth,
                 int outputRate, LinearResampler* resampler, double seconds)
 {
     (void)outputRate;
+#if defined(_WIN32)
+    // Default Windows timer resolution (15.6 ms) overshoots the 11.6 ms
+    // 22050 Hz block period and starves the audio queue; request 1 ms.
+    HighResolutionTimer timerResolution;
+#endif
     const long long framesTarget = seconds > 0.0
         ? std::llrint(seconds * kSampleRate) : -1;
     const long long holdBlocks = std::llrint(
@@ -337,6 +394,16 @@ int runRealtime(const Options& options, SynthHost& synth,
 int runCli(int argc, char** argv)
 {
     Options options;
+    if (const auto configPath = findConfigFile(executableDirectory())) {
+        Config config;
+        std::string configError;
+        if (!loadConfig(*configPath, config, configError)) {
+            std::cerr << "Config warning (" << pathToString(*configPath)
+                      << "): " << configError << std::endl;
+        } else {
+            applyConfig(config, options);
+        }
+    }
     std::string parseError;
     if (!parseOptions(argc, argv, options, parseError)) {
         std::cerr << argv[0] << ": error: " << parseError << std::endl;
@@ -373,14 +440,8 @@ int runCli(int argc, char** argv)
                   << std::endl;
         return 2;
     }
-    if (options.engine == "unicorn") {
-        std::cerr
-            << "Unicorn backend is only available in the Python CLI; "
-            << "the C++ CLI uses the 32-bit native engine (no fallback)."
-            << std::endl;
-        return 2;
-    }
-
+    // --engine unicorn is only meaningful in the Python CLI; C++ builds always
+    // run the native engine, so accept it as a no-op.
     double seconds = options.seconds;
     if (seconds <= 0.0 && options.test_note)
         seconds = 2.0;
@@ -476,7 +537,7 @@ int runCli(int argc, char** argv)
             }
         } else {
             audioStream = openAudioStream(device, options.samplerate, outputRate,
-                                          error);
+                                          error, options.prebuffer_ms);
             if (!audioStream) {
                 if (options.wav) {
                     std::cerr << "Audio output unavailable (" << error

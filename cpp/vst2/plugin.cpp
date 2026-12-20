@@ -1,6 +1,8 @@
 #include "vst2_abi.h"
 
+#include "config.h"
 #include "ecw_synth.h"
+#include "platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -52,75 +54,19 @@ std::string toLower(std::string value)
     return value;
 }
 
-std::filesystem::path moduleDirectory()
+const std::filesystem::path& dllDirectory()
 {
-    HMODULE module = nullptr;
-    if (!GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&moduleDirectory), &module)
-        || module == nullptr) {
-        return {};
-    }
-    std::wstring buffer(MAX_PATH, L'\0');
-    for (;;) {
-        const DWORD size = GetModuleFileNameW(module, buffer.data(),
-                                               static_cast<DWORD>(buffer.size()));
-        if (size == 0)
-            return {};
-        if (size < buffer.size()) {
-            buffer.resize(size);
-            return std::filesystem::path(buffer).parent_path();
-        }
-        buffer.resize(buffer.size() * 2);
-    }
+    static const std::filesystem::path directory = ecwcli::libraryDirectory(
+        reinterpret_cast<const void*>(&dllDirectory));
+    return directory;
 }
 
-std::optional<std::string> getEnvironment(const char* name)
+std::filesystem::path findDriverAsset(const char* fileName)
 {
-    const std::wstring wideName(name, name + std::strlen(name));
-    wchar_t buffer[32768];
-    const DWORD size = GetEnvironmentVariableW(wideName.c_str(), buffer,
-                                               static_cast<DWORD>(std::size(buffer)));
-    if (size == 0 || size >= std::size(buffer))
-        return std::nullopt;
-    const auto utf8 = std::filesystem::path(std::wstring(buffer, size)).u8string();
-    return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
-}
-
-std::vector<std::filesystem::path> assetRoots()
-{
-    std::vector<std::filesystem::path> roots;
-    auto add = [&](const std::filesystem::path& value) {
-        if (value.empty())
-            return;
-        for (const auto& existing : roots) {
-            if (existing == value)
-                return;
-        }
-        roots.push_back(value);
-    };
-    std::error_code ec;
-    add(std::filesystem::current_path(ec));
-    auto directory = moduleDirectory();
-    for (int i = 0; i <= 6 && !directory.empty(); ++i) {
-        add(directory);
-        const auto parent = directory.parent_path();
-        if (parent == directory)
-            break;
-        directory = parent;
-    }
-    return roots;
-}
-
-std::filesystem::path findAsset(const std::filesystem::path& relative)
-{
-    for (const auto& root : assetRoots()) {
-        const auto candidate = root / "driver" / relative;
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(candidate, ec))
-            return candidate;
-    }
+    const std::filesystem::path relative = std::filesystem::path("driver")
+        / fileName;
+    if (const auto found = ecwcli::findRelativeFile(relative, dllDirectory()))
+        return *found;
     return relative;
 }
 
@@ -173,23 +119,51 @@ public:
         effect_.uniqueID = kPluginUniqueId;
         effect_.version = 1000;
         effect_.initialDelay = 0;
+
+        ecwcli::Config config;
+        if (const auto configPath = ecwcli::findConfigFile(dllDirectory())) {
+            std::string error;
+            if (!ecwcli::loadConfig(*configPath, config, error)) {
+                std::fprintf(stderr, "ECWSynth: config error in %s: %s\n",
+                             ecwcli::pathToString(*configPath).c_str(),
+                             error.c_str());
+                config = ecwcli::Config {};
+            }
+        }
+
+        // config.engine is accepted for CLI parity; the VST2 DLL always uses
+        // the native engine, so engine=unicorn is a no-op here.
+        if (config.reverb)
+            reverb_.store(*config.reverb);
+        if (config.chorus)
+            chorus_.store(*config.chorus);
+        if (config.spatial)
+            spatial_.store(*config.spatial);
+        if (config.gain)
+            gain_.store(*config.gain);
+        if (config.samplerate)
+            hostRate_ = static_cast<double>(*config.samplerate);
         ratio_ = static_cast<double>(kNativeRate) / hostRate_;
 
-        std::string driverEnv = getEnvironment("ECWSYNTH_DRIVER").value_or("vxd");
+        std::string driverEnv = ecwcli::getEnvironment("ECWSYNTH_DRIVER")
+            .value_or(config.driver.value_or("vxd"));
         driverEnv = toLower(driverEnv);
         const bool wdm = driverEnv == "wdm";
-        std::filesystem::path driverPath;
-        if (const auto override = getEnvironment(wdm ? "ECWSYNTH_WDM" : "ECWSYNTH_VXD")) {
-            driverPath = std::filesystem::path(*override);
-        } else {
-            driverPath = findAsset(wdm ? "CTAUD2K.SYS" : "CTAUD9X.VXD");
-        }
-        std::filesystem::path ecwPath;
-        if (const auto override = getEnvironment("ECWSYNTH_ECW")) {
-            ecwPath = std::filesystem::path(*override);
-        } else {
-            ecwPath = findAsset("DEFAULT.ECW");
-        }
+        auto resolveAsset = [&](const char* envName,
+                                const std::optional<std::string>& configValue,
+                                const char* fileName) {
+            if (const auto env = ecwcli::getEnvironment(envName))
+                return ecwcli::stringToPath(*env);
+            if (configValue)
+                return ecwcli::resolveConfigPath(config, *configValue);
+            return findDriverAsset(fileName);
+        };
+        const auto driverPath = resolveAsset(
+            wdm ? "ECWSYNTH_WDM" : "ECWSYNTH_VXD",
+            wdm ? config.wdm : config.vxd,
+            wdm ? "CTAUD2K.SYS" : "CTAUD9X.VXD");
+        const auto ecwPath = resolveAsset(
+            "ECWSYNTH_ECW", config.ecw, "DEFAULT.ECW");
         synth_ = std::make_unique<ecw::Synth>(
             wdm ? ecw::DriverKind::wdm : ecw::DriverKind::vxd,
             driverPath, ecwPath);

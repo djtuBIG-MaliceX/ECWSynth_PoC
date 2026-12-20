@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -41,7 +42,7 @@ std::string toLower(std::string text)
 
 class WaveOutStream final : public AudioStream {
 public:
-    WaveOutStream(HWAVEOUT handle, int sampleRate)
+    WaveOutStream(HWAVEOUT handle, int sampleRate, int prebufferMs)
         : handle_(handle)
         , sampleRate_(sampleRate)
     {
@@ -50,6 +51,13 @@ public:
             slot.header = {};
             slot.header.lpData = reinterpret_cast<LPSTR>(slot.data.data());
             slot.header.dwBufferLength = 0;
+        }
+        const long long frames = static_cast<long long>(sampleRate)
+            * std::max(0, prebufferMs) / 1000;
+        prebufferFrames_ = static_cast<std::size_t>(std::max(0LL, frames));
+        if (prebufferFrames_ > 0
+            && waveOutPause(handle_) == MMSYSERR_NOERROR) {
+            paused_ = true;
         }
     }
 
@@ -68,7 +76,11 @@ public:
             const std::size_t chunkFrames = std::min(kSlotFrames,
                                                      totalFrames - offsetFrames);
             auto& slot = slots_[nextSlot_];
-            waitSlot(slot);
+            if (slot.inQueue) {
+                if (paused_)
+                    restart();
+                waitSlot(slot);
+            }
             std::memcpy(slot.data.data(),
                         samples + offsetFrames * 2,
                         chunkFrames * 2 * sizeof(std::int16_t));
@@ -93,6 +105,11 @@ public:
                 slot.inQueue = false;
                 throw std::runtime_error("waveOutWrite failed");
             }
+            if (paused_) {
+                queuedFrames_ += chunkFrames;
+                if (queuedFrames_ >= prebufferFrames_)
+                    restart();
+            }
             nextSlot_ = (nextSlot_ + 1) % kSlots;
             offsetFrames += chunkFrames;
         }
@@ -102,6 +119,16 @@ public:
     {
         if (handle_ == nullptr)
             return;
+        if (paused_) {
+            bool anyQueued = false;
+            for (const auto& slot : slots_)
+                anyQueued = anyQueued || slot.inQueue;
+            if (anyQueued)
+                restart();
+            else
+                paused_ = false;
+        }
+        drain();
         waveOutReset(handle_);
         for (auto& slot : slots_) {
             if (slot.prepared) {
@@ -116,8 +143,10 @@ public:
     }
 
 private:
-    static constexpr int kSlots = 4;
-    static constexpr std::size_t kSlotFrames = 8192;
+    // Large enough to absorb scheduler jitter while the loop paces in real
+    // time; write() blocks (device backpressure) once all slots are queued.
+    static constexpr int kSlots = 32;
+    static constexpr std::size_t kSlotFrames = 4096;
 
     struct Slot {
         WAVEHDR header {};
@@ -125,6 +154,37 @@ private:
         bool prepared = false;
         bool inQueue = false;
     };
+
+    void restart()
+    {
+        if (!paused_ || handle_ == nullptr)
+            return;
+        waveOutRestart(handle_);
+        paused_ = false;
+        queuedFrames_ = 0;
+    }
+
+    void drain()
+    {
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::milliseconds(2000);
+        for (;;) {
+            bool anyQueued = false;
+            for (auto& slot : slots_) {
+                if (!slot.inQueue)
+                    continue;
+                const auto flags = *reinterpret_cast<volatile DWORD*>(
+                    &slot.header.dwFlags);
+                if ((flags & WHDR_DONE) != 0 || (flags & WHDR_INQUEUE) == 0)
+                    slot.inQueue = false;
+                else
+                    anyQueued = true;
+            }
+            if (!anyQueued || std::chrono::steady_clock::now() >= deadline)
+                break;
+            Sleep(1);
+        }
+    }
 
     void waitSlot(Slot& slot)
     {
@@ -144,6 +204,9 @@ private:
     int sampleRate_ = 22050;
     Slot slots_[kSlots];
     int nextSlot_ = 0;
+    std::size_t prebufferFrames_ = 0;
+    std::size_t queuedFrames_ = 0;
+    bool paused_ = false;
 };
 
 std::optional<HWAVEOUT> openWaveOutDevice(UINT deviceId, int rate)
@@ -234,7 +297,7 @@ bool selectAudioDevice(const std::string& spec, AudioDevice& out,
 
 std::unique_ptr<AudioStream> openAudioStream(
     const AudioDevice& device, std::optional<int> requestedRate,
-    int& actualRate, std::string& error)
+    int& actualRate, std::string& error, int prebufferMs)
 {
     UINT deviceId = WAVE_MAPPER;
     try {
@@ -251,7 +314,7 @@ std::unique_ptr<AudioStream> openAudioStream(
         const auto opened = openWaveOutDevice(deviceId, rate);
         if (opened) {
             actualRate = rate;
-            return std::make_unique<WaveOutStream>(*opened, rate);
+            return std::make_unique<WaveOutStream>(*opened, rate, prebufferMs);
         }
     }
     if (requestedRate)

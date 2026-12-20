@@ -182,8 +182,9 @@ bool selectAudioDevice(const std::string& spec, AudioDevice& out,
 
 std::unique_ptr<AudioStream> openAudioStream(
     const AudioDevice& device, std::optional<int> requestedRate,
-    int& actualRate, std::string& error)
+    int& actualRate, std::string& error, int prebufferMs)
 {
+    (void)prebufferMs;
     snd_pcm_t* pcm = nullptr;
     const int openResult = snd_pcm_open(
         &pcm, device.id.c_str(), SND_PCM_STREAM_PLAYBACK, 0);

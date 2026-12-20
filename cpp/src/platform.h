@@ -10,11 +10,21 @@ namespace ecwcli {
 // Directory containing the running executable (or current directory if unknown).
 std::filesystem::path executableDirectory();
 
-// Search roots: current directory, executable directory, and its ancestors.
+// Directory of the module containing `address` (the DLL for VST2, the running
+// executable for the CLI). Falls back to executableDirectory() if unknown.
+std::filesystem::path libraryDirectory(const void* address);
+
+// Search roots: primary directory and its ancestors first, then the current
+// working directory as a fallback.
 std::vector<std::filesystem::path> searchRoots();
+std::vector<std::filesystem::path> searchRoots(
+    const std::filesystem::path& primaryDirectory);
 
 std::optional<std::filesystem::path> findRelativeFile(
     const std::filesystem::path& relative);
+std::optional<std::filesystem::path> findRelativeFile(
+    const std::filesystem::path& relative,
+    const std::filesystem::path& primaryDirectory);
 
 // Locate native/bin/ecwsynth-worker.exe (or the ECWSYNTH_NATIVE_WORKER path).
 std::optional<std::filesystem::path> findNativeWorker();

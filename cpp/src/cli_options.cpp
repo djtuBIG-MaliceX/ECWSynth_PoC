@@ -153,6 +153,15 @@ bool parseOptions(int argc, char** argv, Options& options, std::string& error)
                 return false;
             }
             options.samplerate = rate;
+        } else if (name == "--prebuffer-ms") {
+            if (!requireValue(i, name, inlineValue, hasEquals, value))
+                return false;
+            int ms = 0;
+            if (!parseInt(value, ms) || ms < 0 || ms > 2000) {
+                error = "--prebuffer-ms must be 0..2000";
+                return false;
+            }
+            options.prebuffer_ms = ms;
         } else if (name == "--wav") {
             if (!requireValue(i, name, inlineValue, hasEquals, value))
                 return false;
@@ -228,7 +237,7 @@ void printHelp(const char* program)
         << "Driver / bank options:\n"
         << "  --driver vxd|wdm       Driver engine: vxd (CTAUD9X.VXD, default) or wdm (CTAUD2K.SYS)\n"
         << "  --engine auto|native|unicorn\n"
-        << "                         Execution backend (C++ uses the 32-bit native engine; Unicorn is Python-only)\n"
+        << "                         Execution backend (C++ builds always use the native engine; unicorn is a no-op)\n"
         << "  --vxd PATH             Path to CTAUD9X.VXD\n"
         << "  --wdm PATH             Path to CTAUD2K.SYS\n"
         << "  --ecw PATH             Path to ECW bank (default: driver/DEFAULT.ECW)\n\n"
@@ -238,6 +247,7 @@ void printHelp(const char* program)
         << "  --sysex HEX            Send SysEx at startup (repeatable; GM reset is translated)\n"
         << "  --audio INDEX|NAME     Audio output device index (0-based) or name substring (default: 0)\n"
         << "  --samplerate HZ        Output sample rate (default: 22050, else resample)\n"
+        << "  --prebuffer-ms MS      Audio queue prefill before playback (default: 100)\n"
         << "  --wav PATH             Write WAV during live run, or offline with --midi-file/--test-note\n"
         << "  --no-audio             Do not open an audio output device\n\n"
         << "Render / test options:\n"
@@ -253,6 +263,13 @@ void printHelp(const char* program)
         << "  --reverb 0-3           Driver reverb level (default: 0)\n"
         << "  --chorus 0-3           Driver chorus level (default: 0)\n"
         << "  --spatial 0-3          Spatializer mode (default: 0)\n\n"
+        << "Config file:\n"
+        << "  Optional config.ini next to the executable (or an ancestor, then CWD)\n"
+        << "  supplies defaults; command-line options override it. Keys: driver,\n"
+        << "  engine, vxd, wdm, ecw, midi_backend, midi, audio, samplerate,\n"
+        << "  prebuffer_ms, reverb, chorus, spatial. The VST2 plugin reads the same\n"
+        << "  file next to ECWSynth.dll (plus gain, and samplerate as its initial\n"
+        << "  host-rate fallback). engine=unicorn is a no-op for C++ builds.\n\n"
         << "Other:\n"
         << "  --list-devices         List MIDI input and stereo audio output devices\n"
         << "  -h, --help, --usage    Print this help message and exit\n\n"
