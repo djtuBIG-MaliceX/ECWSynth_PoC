@@ -90,6 +90,7 @@ int main()
     const std::wstring kindArg = argv[1];
     const std::wstring driverPath = argv[2];
     const std::wstring ecwPath = argv[3];
+    const std::wstring modeArg = argc >= 5 ? argv[4] : L"auto";
     LocalFree(argv);
 
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
@@ -100,11 +101,16 @@ int main()
     const ecw::DriverKind kind =
         (kindArg == L"wdm" || kindArg == L"WDM") ? ecw::DriverKind::wdm
                                                  : ecw::DriverKind::vxd;
+    ecw::EngineMode mode = ecw::EngineMode::automatic;
+    if (modeArg == L"native" || modeArg == L"NATIVE")
+        mode = ecw::EngineMode::native;
+    else if (modeArg == L"decompiled" || modeArg == L"DECOMPILED")
+        mode = ecw::EngineMode::decompiled;
     std::unique_ptr<ecw::Synth> synth;
     try {
         synth = std::make_unique<ecw::Synth>(
             kind, std::filesystem::path(driverPath),
-            std::filesystem::path(ecwPath));
+            std::filesystem::path(ecwPath), mode);
     } catch (const std::exception& error) {
         writeStatus(out, false, error.what());
         return 1;

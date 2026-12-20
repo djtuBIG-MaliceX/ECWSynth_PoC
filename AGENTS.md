@@ -1,6 +1,6 @@
 # AGENTS.md — Creative S/W Synth POC internals
 
-Purpose: run the real Creative AudioPCI software synthesizer from either the Win9x VxD (`CTAUD9X.VXD`) or the WDM driver (`CTAUD2K.SYS`) in Unicorn or natively in the C++ 32-bit worker, and expose it as a MIDI-input/MIDI-file/WAV-or-realtime-output CLI. The native VxD path uses `native/src/vxd_compiled.cpp`, a compile-time C++ reconstruction of the VxD synth and its ECW loader derived from the IDA/REA decompilation; it does not load `CTAUD9X.VXD`. The WDM native path and Unicorn paths still boot the original driver images and use the driver's own ECW parser. Do not add a second ECW parser outside the compiled VxD reconstruction unless explicitly replacing the driver path.
+Purpose: run the real Creative AudioPCI software synthesizer from either the Win9x VxD (`CTAUD9X.VXD`) or the WDM driver (`CTAUD2K.SYS`) in Unicorn or natively in the C++ 32-bit worker, and expose it as a MIDI-input/MIDI-file/WAV-or-realtime-output CLI. The default VxD path (`--driver decompiled`) uses `native/src/vxd_compiled.cpp`, a compile-time C++ reconstruction of the VxD synth and its ECW loader derived from the IDA/REA decompilation; it does not load `CTAUD9X.VXD`. The WDM native path and Unicorn paths still boot the original driver images and use the driver's own ECW parser. Do not add a second ECW parser outside the compiled VxD reconstruction unless explicitly replacing the driver path.
 
 ## Mental model
 
@@ -8,9 +8,9 @@ Two layers:
 
 1. **`synth_engine.py` — emulator + driver bridge; `native_engine.py` + `native/` — native bridge**
    - `Emu` loads `CTAUD9X.VXD` as a 32-bit LE image at `BASE=0x10000` or `CTAUD2K.SYS` as a 32-bit PE image via `pe_image.py` at the same base.
-   - The native engine (`native/src/synth_core.cpp`) implements the same boot/shims in C++ inside `native/bin/ecwsynth-worker.exe`; `native_engine.py` launches it and exposes matching `NativeCreativeSynth` / `NativeCreativeWdmSynth` classes. `--engine auto` prefers the native worker when present, else Unicorn. For `DriverKind::vxd`, `synth_core.cpp` delegates directly to `CompiledVxdSynth` (`native/src/vxd_compiled.cpp`); for `DriverKind::wdm`, it maps/executes `CTAUD2K.SYS` through the native PE shim path.
+   - The native engine (`native/src/synth_core.cpp`) implements the same boot/shims in C++ inside `native/bin/ecwsynth-worker.exe`; `native_engine.py` launches it and exposes matching `NativeCreativeSynth` / `NativeCreativeWdmSynth` classes. `--engine auto` prefers the native worker when present, else Unicorn for `vxd`/`wdm`. `EngineMode::automatic`/`decompiled` uses `CompiledVxdSynth` (`native/src/vxd_compiled.cpp`) for `DriverKind::vxd`; `EngineMode::native` maps/executes the original `CTAUD9X.VXD` through `bootVxd()` or `CTAUD2K.SYS` through the native PE shim path.
    - Provides minimal VxD interrupt, COS, memory, file, and stream shims for Unicorn VxD, and PE IAT/import stubs (kernel pool `ExAllocatePoolWithTag`/`ExFreePool`, interlocked helpers) for the WDM driver. Unicorn VxD and native WDM get the same fake IFA/IFB/IFC/ENG/STR service objects and file shims; native compiled VxD needs no service objects and reads only the ECW bank.
-   - `CreativeSynth` boots `CTAUD9X.VXD` in Unicorn; `NativeCreativeSynth` runs the compiled VxD port; `CreativeWdmSynth` (Unicorn) and `NativeCreativeWdmSynth` (mapped WDM) boot `CTAUD2K.SYS`. They load `DEFAULT.ECW` through the driver (or compiled loader) and expose:
+   - `CreativeSynth` boots `CTAUD9X.VXD` in Unicorn; `NativeCreativeSynth` runs the compiled VxD port by default (`engine_mode="decompiled"`) and maps the original VxD when `engine_mode="native"` is explicitly selected; `CreativeWdmSynth` (Unicorn) and `NativeCreativeWdmSynth` (mapped WDM) boot `CTAUD2K.SYS`. The Python CLI defaults to `--driver decompiled`, selecting the compiled CTAUD9X worker path (no driver image required); `--driver vxd --vxd PATH` activates the mapped native VxD loader. They load `DEFAULT.ECW` through the driver (or compiled loader) and expose:
      - `send_midi(mim_data_dword)`
      - `send_sysex(bytes) -> bool` (GM System On/Off translated; other SysEx returns False)
      - `send_midi_event(int|bytes)` (dispatches short dword vs SysEx bytes)
@@ -19,13 +19,13 @@ Two layers:
      - `set_renderer_flags(raw)` (raw renderer post-effect word)
 2. **`synth_cli.py` — host application**
    - Live MIDI input through `midiio.py` using `python-rtmidi` on all platforms (WinMM on Windows, CoreMIDI on macOS, ALSA/JACK on Linux). Offline Standard MIDI File input uses `mido`.
-   - `--driver vxd|wdm` selects the synth engine; `--engine auto|unicorn|native` selects the execution backend; `--vxd`/`--wdm`/`--ecw` override the driver/bank paths.
+   - `--driver decompiled|vxd|wdm` selects the synth engine and defaults to `decompiled`; `--engine auto|unicorn|native` selects the execution backend; `--vxd`/`--wdm`/`--ecw` override the driver/bank paths. Supplying `--vxd PATH` with `--driver vxd` and the native worker explicitly activates the mapped original VxD loader; omitting the path uses the compiled reconstruction for native VxD. Unicorn `vxd` uses the path or defaults to `driver/CTAUD9X.VXD`.
    - `--reverb`, `--chorus`, `--spatial` map to the driver renderer post-effect fields.
    - Realtime sounddevice output, optional simultaneous WAV recording, and keyboard `W` toggle for auto-numbered WAV logging.
    - Offline MIDI-file-to-WAV rendering.
    - Linear resampling fallback when output device rejects 22050 Hz.
 3. **`cpp/` + root `CMakeLists.txt` — C++ CLI and 32-bit Windows VST2**
-   - `ecwsynth` CLI: 32-bit Windows builds link `ecw_synth_core` directly (`ECW_DIRECT_NATIVE`); 64-bit Windows and POSIX builds use the same binary worker protocol via `WorkerSynth` (Windows: `ecwsynth-worker.exe`; POSIX: Wine + `winepath`/`Z:` conversion). The C++ CLI has no Unicorn fallback; a 64-bit/POSIX build fails to start if the worker (or Wine) is unavailable. `--driver vxd` uses the compiled VxD engine and ignores `--vxd`; `--driver wdm` uses the runtime-mapped WDM path.
+   - `ecwsynth` CLI: 32-bit Windows builds link `ecw_synth_core` directly (`ECW_DIRECT_NATIVE`); 64-bit Windows and POSIX builds use the same binary worker protocol via `WorkerSynth` (Windows: `ecwsynth-worker.exe`; POSIX: Wine + `winepath`/`Z:` conversion). The C++ CLI has no Unicorn fallback; a 64-bit/POSIX build fails to start if the worker (or Wine) is unavailable. `--driver decompiled` is the default; `--driver vxd` uses the compiled VxD engine unless an explicit `--vxd PATH` (CLI) or `vxd=` with `driver=vxd` (config.ini) activates the mapped native VxD loader; `--driver decompiled` treats `--vxd` and `--wdm` as no-ops; `--driver wdm` uses the runtime-mapped WDM path.
    - C++ CLI implements equivalent options, offline MIDI-file/test-note WAV rendering (matching Python WAV bytes), and platform live MIDI/audio: Windows WinMM MIDI + waveOut; Linux ALSA sequencer + ALSA PCM (optional at compile time); macOS CoreMIDI + AudioQueue.
    - `ECWSynth.dll` VST2 (`cpp/vst2/plugin.cpp`, `cpp/vst2/vst2_abi.h`): 32-bit Windows MODULE, links `ecw_synth_core`, independent VST 2.4 ABI header (no Steinberg SDK), synth with 4 parameters (reverb/chorus/spatial/gain), chunk save/restore, MIDI/GM-reset SysEx, linear resampling from 22050 Hz to host rate. VST2 is only built for 32-bit Windows; supports simultaneous in-process synth instances with no fixed cap (VST MIDI Driver creates 2, foo_midi creates 3). Compiled VxD instances are independent C++ state machines; WDM instances use per-instance relocated image/arena mappings and a global driver-execution mutex.
 
@@ -62,7 +62,7 @@ The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a 
 | `midiio.py` | `rtmidi_import_error`; `available_midi_backends`; `resolve_midi_backend`; polling `RtMidiInput` (short + SysEx); `open_midi_input`; `list_midi_inputs`/`select_midi_input` |
 | `le_image.py` | LE/MZ loader + relocation/fixup application (`load_le(vxd_path, BASE)`) |
 | `pe_image.py` | 32-bit PE image loader + import table parser (`load_pe(path, BASE)`) |
-| `driver/CTAUD9X.VXD` | Source driver VxD image; default engine (`--driver vxd`). |
+| `driver/CTAUD9X.VXD` | Source driver VxD image; used by Unicorn VxD and the explicitly selected mapped native VxD loader (`--driver vxd --vxd PATH` or config `driver=vxd` + `vxd=`); default `--driver decompiled` does not need it. |
 | `driver/CTAUD2K.SYS` | Source driver WDM image (`--driver wdm`). |
 | `driver/DEFAULT.ECW` | Source driver default 2 MB ECW bank loaded by the driver. |
 | `driver/Eapci4m.ecw` | Source driver 4 MB ECW bank; selected with `--ecw`. |
@@ -414,7 +414,7 @@ Observed on the development machine:
   - Invoking `synth_cli.py` with no arguments prints the help/usage prompt and exits 0. `--run` starts playback with automatic/default device selection (needed because no-arg invocation no longer starts the synth).
   - MIDI backend selection uses `resolve_midi_backend()` and `open_midi_input()`. `--midi-backend auto|rtmidi` defaults to `auto`; both select `rtmidi`.
   - `select_midi_input(spec=0, backend="auto")`: numeric 0-based index or case-insensitive substring within the RtMidi input list; default `0`. Out-of-range errors point to `--list-devices`.
-  - Driver selection: `--driver vxd|wdm` defaults to `vxd`; `--vxd PATH` and `--wdm PATH` override paths; `--ecw PATH` overrides the bank. `main()` instantiates `CreativeSynth` or `CreativeWdmSynth` accordingly.
+  - Driver selection: `--driver decompiled|vxd|wdm` defaults to `decompiled`; `--vxd PATH` activates the mapped native VxD loader when `--driver vxd`; `--wdm PATH` overrides the WDM path; `--ecw PATH` overrides the bank. `main()` instantiates `NativeCreativeSynth` with `engine_mode="native"` only when the explicit VxD path is supplied (otherwise `"decompiled"`), `CreativeSynth` for Unicorn VxD, or `NativeCreativeWdmSynth`/`CreativeWdmSynth` for WDM.
   - `list_audio_outputs()`: filters sounddevice devices to stereo outputs (`max_output_channels >= 2`) and assigns a logical 0-based index to each; returns tuples `(logical_index, sounddevice_device_id, name, samplerate, is_system_default)`. `print_devices()` displays these 0-based indices.
   - `select_audio_output(spec=0)`: accepts the logical 0-based index from `list_audio_outputs()` (default `0`) or a name substring, and returns `(sounddevice_device_id, name)`. Do not confuse the displayed logical index with sounddevice's raw device id.
   - `choose_output_rate`: tries 22,050 Hz first, then 48k/44.1k/96k, then device default; if chosen rate != 22050, `LinearResampler` linearly interpolates stereo frames.
@@ -432,7 +432,7 @@ Observed on the development machine:
 | Windows native or Wine Python | `python-rtmidi` (WinMM API) | sounddevice/PortAudio | Local `.venv` uses `.venv\Scripts\python.exe`. `python-rtmidi` 1.5.8 has wheels through Python 3.12; newer Python builds from source (MSVC). |
 | macOS | `python-rtmidi` (CoreMIDI API) | sounddevice/PortAudio | `python-rtmidi` is an unconditional dependency; pip/uv install CoreMIDI wheels for Python 3.10–3.12 or build from source. |
 | Native Linux | `python-rtmidi` (ALSA/JACK API) | sounddevice/PortAudio | Offline/test-note/WAV paths do not need a sound card. Debian may need `libportaudio2`, `libasound2-dev`, `libjack-jackd2-dev` when building from source; ALSA sequencer endpoints must expose MIDI ports. |
-| Offline only (`--wav`, `--midi-file`, `--test-note --no-audio`) | none required unless live capture is requested | may be disabled with `--no-audio` | Portable Python/Unicorn/numpy path on all platforms; works for both `--driver vxd` and `--driver wdm`. |
+| Offline only (`--wav`, `--midi-file`, `--test-note --no-audio`) | none required unless live capture is requested | may be disabled with `--no-audio` | Portable Python/Unicorn/numpy path on all platforms; works for `--driver decompiled`, `--driver vxd`, and `--driver wdm`. |
 
 Observed WSL Debian 13 caveats/evidence: `sounddevice` required system PortAudio (`libportaudio2`), and this environment exposed no `/dev/snd/seq`, so plain RtMidi enumeration failed. Offline rendering succeeded natively. After installing `jackd2`/JACK headers and rebuilding `python-rtmidi` so its compiled APIs were ALSA+JACK, a virtual JACK output feeding `--midi-backend rtmidi` produced a valid live capture (`RtMidiOut Client:ECW Feeder`, 2 s, nonzero PCM). On a standard Linux desktop use ALSA sequencer ports or JACK; WSL needs one of those endpoints.
 

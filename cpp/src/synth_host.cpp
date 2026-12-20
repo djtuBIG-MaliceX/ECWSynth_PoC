@@ -4,9 +4,10 @@
 
 namespace ecwcli {
 
-SynthHost::SynthHost(DriverKind kind, const std::filesystem::path& driverPath,
+SynthHost::SynthHost(DriverKind kind, EngineMode mode,
+                     const std::filesystem::path& driverPath,
                      const std::filesystem::path& ecwPath)
-    : backend_(createSynthBackend(kind, driverPath, ecwPath))
+    : backend_(createSynthBackend(kind, mode, driverPath, ecwPath))
 {
 }
 

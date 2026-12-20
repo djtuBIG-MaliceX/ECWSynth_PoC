@@ -146,9 +146,12 @@ public:
         ratio_ = static_cast<double>(kNativeRate) / hostRate_;
 
         std::string driverEnv = ecwcli::getEnvironment("ECWSYNTH_DRIVER")
-            .value_or(config.driver.value_or("vxd"));
+            .value_or(config.driver.value_or("decompiled"));
         driverEnv = toLower(driverEnv);
         const bool wdm = driverEnv == "wdm";
+        const bool explicitVxd = ecwcli::getEnvironment("ECWSYNTH_VXD").has_value()
+            || config.vxd.has_value();
+        const bool mappedVxd = !wdm && driverEnv == "vxd" && explicitVxd;
         auto resolveAsset = [&](const char* envName,
                                 const std::optional<std::string>& configValue,
                                 const char* fileName) {
@@ -158,15 +161,18 @@ public:
                 return ecwcli::resolveConfigPath(config, *configValue);
             return findDriverAsset(fileName);
         };
-        const auto driverPath = resolveAsset(
-            wdm ? "ECWSYNTH_WDM" : "ECWSYNTH_VXD",
-            wdm ? config.wdm : config.vxd,
-            wdm ? "CTAUD2K.SYS" : "CTAUD9X.VXD");
+        const auto driverPath = wdm
+            ? resolveAsset("ECWSYNTH_WDM", config.wdm, "CTAUD2K.SYS")
+            : (mappedVxd
+                   ? resolveAsset("ECWSYNTH_VXD", config.vxd, "CTAUD9X.VXD")
+                   : findDriverAsset("CTAUD9X.VXD"));
         const auto ecwPath = resolveAsset(
             "ECWSYNTH_ECW", config.ecw, "DEFAULT.ECW");
         synth_ = std::make_unique<ecw::Synth>(
             wdm ? ecw::DriverKind::wdm : ecw::DriverKind::vxd,
-            driverPath, ecwPath);
+            driverPath, ecwPath,
+            wdm || mappedVxd ? ecw::EngineMode::native
+                             : ecw::EngineMode::decompiled);
         applyEffectsLocked();
     }
 

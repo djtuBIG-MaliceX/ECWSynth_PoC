@@ -136,8 +136,8 @@ bool loadConfig(const std::filesystem::path& path, Config& out,
 
         if (key == "driver") {
             const std::string lowered = toLower(value);
-            if (lowered != "vxd" && lowered != "wdm")
-                return invalid("vxd or wdm");
+            if (lowered != "vxd" && lowered != "wdm" && lowered != "decompiled")
+                return invalid("vxd, wdm, or decompiled");
             parsed.driver = lowered;
         } else if (key == "engine") {
             const std::string lowered = toLower(value);

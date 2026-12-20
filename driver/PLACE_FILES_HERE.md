@@ -2,7 +2,7 @@
 
 Defaults will assume the following files are present:
 
-- CTAUD9X.VXD (sha1: `f4d78b72688df22ccff4e58971ef37e35b1c6df7`) — Win9x VxD (default `--driver vxd`)
+- CTAUD9X.VXD (sha1: `f4d78b72688df22ccff4e58971ef37e35b1c6df7`) — Win9x VxD (`--driver vxd`/Unicorn; explicit `--driver vxd --vxd PATH`/config `vxd=` activates the mapped native loader; default `--driver decompiled` does not need it)
 - CTAUD2K.SYS (sha1: `e46306d3aed38525e86915a825937fc1f25ec3f2`) — WDM driver (`--driver wdm`)
 - DEFAULT.ECW (any ECW bank, usually the 2mb one by default)
 

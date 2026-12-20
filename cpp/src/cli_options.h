@@ -8,7 +8,7 @@
 namespace ecwcli {
 
 struct Options {
-    std::string driver = "vxd";
+    std::string driver = "decompiled";
     std::string engine = "auto";
     std::optional<std::string> vxd;
     std::optional<std::string> wdm;

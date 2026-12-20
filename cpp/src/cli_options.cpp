@@ -99,8 +99,9 @@ bool parseOptions(int argc, char** argv, Options& options, std::string& error)
             if (!requireValue(i, name, inlineValue, hasEquals, value))
                 return false;
             options.driver = toLower(value);
-            if (options.driver != "vxd" && options.driver != "wdm") {
-                error = "--driver must be vxd or wdm";
+            if (options.driver != "vxd" && options.driver != "wdm"
+                && options.driver != "decompiled") {
+                error = "--driver must be vxd, wdm, or decompiled";
                 return false;
             }
         } else if (name == "--engine") {
@@ -235,10 +236,11 @@ void printHelp(const char* program)
         << "(default) or CTAUD2K.SYS (--driver wdm), loads DEFAULT.ECW, accepts live MIDI\n"
         << "or a Standard MIDI File, and plays 22,050 Hz stereo audio or writes WAV files.\n\n"
         << "Driver / bank options:\n"
-        << "  --driver vxd|wdm       Engine: vxd (compiled CTAUD9X, default) or wdm (CTAUD2K.SYS)\n"
+        << "  --driver decompiled|vxd|wdm\n"
+        << "                         Engine: decompiled (compiled CTAUD9X, default), vxd (CTAUD9X.VXD; with --vxd, mapped native loader), or wdm (CTAUD2K.SYS)\n"
         << "  --engine auto|native|unicorn\n"
         << "                         Execution backend (C++ builds always use the native engine; unicorn is a no-op)\n"
-        << "  --vxd PATH             Accepted for compatibility; unused by the compiled VxD engine\n"
+        << "  --vxd PATH             CTAUD9X.VXD; with --driver vxd selects the mapped native VxD loader (optional)\n"
         << "  --wdm PATH             Path to CTAUD2K.SYS\n"
         << "  --ecw PATH             Path to ECW bank (default: driver/DEFAULT.ECW)\n\n"
         << "MIDI / audio options:\n"

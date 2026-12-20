@@ -32,16 +32,34 @@ std::string kindName(DriverKind kind)
     return kind == DriverKind::vxd ? "vxd" : "wdm";
 }
 
+std::string modeName(EngineMode mode)
+{
+    switch (mode) {
+    case EngineMode::native:
+        return "native";
+    case EngineMode::decompiled:
+        return "decompiled";
+    default:
+        return "auto";
+    }
+}
+
 #if defined(ECW_DIRECT_NATIVE)
 
 class DirectSynth final : public SynthBackend {
 public:
-    DirectSynth(DriverKind kind, const std::filesystem::path& driverPath,
+    DirectSynth(DriverKind kind, EngineMode mode,
+                const std::filesystem::path& driverPath,
                 const std::filesystem::path& ecwPath)
         : synth_(std::make_unique<ecw::Synth>(
               kind == DriverKind::vxd ? ecw::DriverKind::vxd
                                       : ecw::DriverKind::wdm,
-              driverPath, ecwPath))
+              driverPath, ecwPath,
+              mode == EngineMode::native
+                  ? ecw::EngineMode::native
+                  : (mode == EngineMode::decompiled
+                         ? ecw::EngineMode::decompiled
+                         : ecw::EngineMode::automatic)))
     {
     }
 
@@ -80,7 +98,8 @@ private:
 
 class WorkerProcess {
 public:
-    WorkerProcess(DriverKind kind, const std::filesystem::path& driverPath,
+    WorkerProcess(DriverKind kind, EngineMode mode,
+                  const std::filesystem::path& driverPath,
                   const std::filesystem::path& ecwPath)
     {
         const auto worker = findNativeWorker();
@@ -90,11 +109,12 @@ public:
                 "this build requires the native worker and has no Unicorn fallback");
         }
         const std::string kindText = kindName(kind);
+        const std::string modeText = modeName(mode);
         const std::string driverText = pathToString(std::filesystem::absolute(driverPath));
         const std::string ecwText = pathToString(std::filesystem::absolute(ecwPath));
 
 #if defined(_WIN32)
-        launchWindows(*worker, kindText, driverText, ecwText);
+        launchWindows(*worker, kindText, driverText, ecwText, modeText);
 #else
         const auto wine = findExecutableInPath("wine");
         const auto wine64 = wine ? std::nullopt : findExecutableInPath("wine64");
@@ -109,6 +129,7 @@ public:
         argv.push_back(kindText);
         argv.push_back(winePath(driverPath));
         argv.push_back(winePath(ecwPath));
+        argv.push_back(modeText);
         launchPosix(argv);
 #endif
         const std::uint8_t status = readByte();
@@ -253,7 +274,7 @@ private:
 
     void launchWindows(const std::filesystem::path& worker,
                        const std::string& kind, const std::string& driver,
-                       const std::string& ecw)
+                       const std::string& ecw, const std::string& mode)
     {
         SECURITY_ATTRIBUTES security { sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
         HANDLE childInRead = nullptr;
@@ -282,14 +303,12 @@ private:
 
         const std::wstring workerText = worker.wstring();
         const std::wstring kindWide(kind.begin(), kind.end());
-        const std::filesystem::path driverPath(driver);
-        const std::filesystem::path ecwPath(ecw);
+        const std::wstring modeWide(mode.begin(), mode.end());
         std::wstring commandLine = quoteArg(workerText + L"") + L" "
             + quoteArg(kindWide) + L" "
             + quoteArg(std::filesystem::path(driver).wstring()) + L" "
-            + quoteArg(std::filesystem::path(ecw).wstring());
-        (void)driverPath;
-        (void)ecwPath;
+            + quoteArg(std::filesystem::path(ecw).wstring()) + L" "
+            + quoteArg(modeWide);
 
         STARTUPINFOW startup {};
         startup.cb = sizeof(startup);
@@ -498,9 +517,10 @@ private:
 
 class WorkerSynth final : public SynthBackend {
 public:
-    WorkerSynth(DriverKind kind, const std::filesystem::path& driverPath,
+    WorkerSynth(DriverKind kind, EngineMode mode,
+                const std::filesystem::path& driverPath,
                 const std::filesystem::path& ecwPath)
-        : process_(std::make_unique<WorkerProcess>(kind, driverPath, ecwPath))
+        : process_(std::make_unique<WorkerProcess>(kind, mode, driverPath, ecwPath))
     {
     }
 
@@ -543,13 +563,13 @@ private:
 } // namespace
 
 std::unique_ptr<SynthBackend> createSynthBackend(
-    DriverKind kind, const std::filesystem::path& driverPath,
+    DriverKind kind, EngineMode mode, const std::filesystem::path& driverPath,
     const std::filesystem::path& ecwPath)
 {
 #if defined(ECW_DIRECT_NATIVE)
-    return std::make_unique<DirectSynth>(kind, driverPath, ecwPath);
+    return std::make_unique<DirectSynth>(kind, mode, driverPath, ecwPath);
 #else
-    return std::make_unique<WorkerSynth>(kind, driverPath, ecwPath);
+    return std::make_unique<WorkerSynth>(kind, mode, driverPath, ecwPath);
 #endif
 }
 

@@ -4,7 +4,7 @@
 
 ECWSynth is a cross-platform host for the Creative S/W Synth / Ensoniq AudioPCI 64 / SB PCI 128 **MIDI software synthesizer**. This repo exists and is intended for use without having to fire up an old Win9x virtual machine, emulator or your old box from the 90s/early 2000s.
 
-The way this works is it takes the original Creative driver code and runs it either inside an emulated x86 environment (Unicorn) or natively in a 32-bit Windows process (direct-linked into the C++ CLI/VST2, or via `native/bin/ecwsynth-worker.exe` for the Python CLI and 64-bit/POSIX C++ CLI builds). The Win9x VxD synth/ECW engine (`CTAUD9X.VXD`, default) has been reconstructed at compile time as C++ in `native/src/vxd_compiled.cpp` from an IDA/REA decompilation; the native `vxd` path does not load or execute `CTAUD9X.VXD`. The WDM driver (`CTAUD2K.SYS`, selectable with `--driver wdm`) is still mapped and executed at runtime through the native shim core. Python Unicorn mode still boots the original driver images for reference and parity checks. The compiled VxD path includes its own ECW loader ported from the driver; the WDM path uses the driver's ECW parser at runtime. MIDI input is taken from a live MIDI port through `python-rtmidi` (WinMM on Windows, CoreMIDI on macOS, ALSA/JACK on Linux) or a Standard MIDI File. The rendered 22,050 Hz stereo PCM is sent to an audio output device and/or captured to a WAV file.
+The way this works is it takes the original Creative driver code and runs it either inside an emulated x86 environment (Unicorn) or natively in a 32-bit Windows process (direct-linked into the C++ CLI/VST2, or via `native/bin/ecwsynth-worker.exe` for the Python CLI and 64-bit/POSIX C++ CLI builds). The Win9x VxD synth/ECW engine (`CTAUD9X.VXD`) has been reconstructed at compile time as C++ in `native/src/vxd_compiled.cpp` from an IDA/REA decompilation; the default `--driver decompiled` path does not load or execute `CTAUD9X.VXD`. The WDM driver (`CTAUD2K.SYS`, selectable with `--driver wdm`) is still mapped and executed at runtime through the native shim core. Supplying an explicit VxD path with `--driver vxd` and the native worker (`--driver vxd --vxd PATH`) opts into the mapped original VxD loader; Python Unicorn mode still boots the original driver images for reference and parity checks. The compiled VxD path includes its own ECW loader ported from the driver; the WDM path uses the driver's ECW parser at runtime. MIDI input is taken from a live MIDI port through `python-rtmidi` (WinMM on Windows, CoreMIDI on macOS, ALSA/JACK on Linux) or a Standard MIDI File. The rendered 22,050 Hz stereo PCM is sent to an audio output device and/or captured to a WAV file.
 
 Front-ends provided:
 
@@ -14,7 +14,7 @@ Front-ends provided:
 
 `CTAUDFX.DLL` is Creative's DirectX/DMO effects plug-in ("Creative SB FX Plug-in"), not the WDM wavetable synth. The WDM synth engine lives in `CTAUD2K.SYS`.
 
-For the Python CLI, `--engine auto` (the default) uses the native worker when `native/bin/ecwsynth-worker.exe` is present, and otherwise falls back to Unicorn. `--engine native` forces the worker; `--engine unicorn` forces emulation. The native worker is built from the portable C++ core in `native/`: the VxD synth is compiled from the decompilation, while the WDM synth maps and relocates `CTAUD2K.SYS` and services its OS imports. The C++ CLI and VST2 DLL always use the native engine (no Unicorn fallback); the 64-bit/POSIX C++ CLI runs the 32-bit worker, while the 32-bit Windows C++ CLI and VST2 DLL link the core directly.
+For the Python CLI, `--driver decompiled` is the default and selects the compiled CTAUD9X reconstruction through the native worker (no `CTAUD9X.VXD` image or Unicorn fallback). `--driver vxd` selects CTAUD9X.VXD: with `--engine unicorn` it boots the original image; with `--engine native`/`auto`, supplying an explicit `--vxd PATH` activates the mapped native VxD loader, while omitting the path uses the compiled reconstruction. `--driver wdm` selects CTAUD2K.SYS. `--engine auto` (the default) uses the native worker when `native/bin/ecwsynth-worker.exe` is present, and otherwise falls back to Unicorn for `vxd`/`wdm`; `--engine native` forces the worker; `--engine unicorn` forces emulation and is rejected by `--driver decompiled`. The native worker is built from the portable C++ core in `native/`: the VxD synth is compiled from the decompilation, while the WDM synth maps and relocates `CTAUD2K.SYS` and services its OS imports. The C++ CLI and VST2 DLL always use the native engine (no Unicorn fallback); the 64-bit/POSIX C++ CLI runs the 32-bit worker, while the 32-bit Windows C++ CLI and VST2 DLL link the core directly.
 
 ## Requirements
 
@@ -25,12 +25,12 @@ For the Python CLI, `--engine auto` (the default) uses the native worker when `n
   - `sounddevice` — PortAudio output on Windows and Linux
   - `mido` — Standard MIDI File parsing for `--midi-file`
   - `python-rtmidi` — live MIDI input
-- Optional native engine (for the Python CLI): `native/bin/ecwsynth-worker.exe`, a 32-bit Windows console executable built from `native/`. On Windows it runs directly; on Linux/macOS it runs under Wine (`wine`/`wine64`). If it is absent, the Python CLI's `--engine auto` uses the Unicorn path. See the Python CLI quick start for a worker-only build, or the C++ section for a full 32-bit build that also produces it; set `ECWSYNTH_NATIVE_WORKER` to an alternate binary path if needed.
+- Native engine worker: `native/bin/ecwsynth-worker.exe`, a 32-bit Windows console executable built from `native/`. It is required for the default `--driver decompiled` path, native WDM, and the explicit mapped native VxD path; `--driver vxd --engine unicorn` remains available for Python Unicorn reference rendering. On Windows it runs directly; on Linux/macOS it runs under Wine (`wine`/`wine64`). See the Python CLI quick start for a worker-only build, or the C++ section for a full 32-bit build that also produces it; set `ECWSYNTH_NATIVE_WORKER` to an alternate binary path if needed.
 - Required files in `driver/`:
   - **Synth engine files:**
-    - `driver/CTAUD9X.VXD` — Creative AudioPCI VxD containing the original ECW loader and software synth. Required only by the Python Unicorn reference path; the native `vxd` path uses the compiled reconstruction and does not read this file.
+    - `driver/CTAUD9X.VXD` — Creative AudioPCI VxD containing the original ECW loader and software synth. Required by Unicorn VxD (`--driver vxd --engine unicorn`) and by the explicitly enabled mapped native VxD loader (`--driver vxd --vxd PATH`, or config `driver=vxd` with `vxd=PATH`); the default `--driver decompiled` path does not read this file.
     - `driver/CTAUD2K.SYS` — Creative WDM driver containing the equivalent ECW loader and software synth; required only when selecting `--driver wdm` (mapped/executed at runtime).
-    - Either driver is sufficient on its own: the default `vxd` native engine needs no VxD file, and WDM needs `CTAUD2K.SYS` (for `--driver wdm` or Unicorn parity).
+    - Either driver is sufficient on its own: the default `decompiled` engine needs no VxD file, and WDM needs `CTAUD2K.SYS` (for `--driver wdm` or Unicorn parity).
   - **ECW sound bank (provide at least one):**
     - `driver/DEFAULT.ECW` — default 2 MB ECW sound bank used unless another bank is selected.
     - `driver/eapci4m.ecw` — optional 4 MB ECW sound bank.
@@ -96,9 +96,10 @@ uv run synth_cli.py --list-devices
 # Run with automatic MIDI input selection
 uv run synth_cli.py --run
 
-# Force the native worker (or emulator)
+# Force the native worker (or emulator), or select the explicit compiled VxD engine
 uv run synth_cli.py --engine native --test-note --seconds 1 --no-audio --wav native.wav
 uv run synth_cli.py --engine unicorn --test-note --seconds 1 --no-audio --wav emu.wav
+uv run synth_cli.py --driver decompiled --test-note --seconds 1 --no-audio --wav decompiled.wav
 ```
 
 By default, `--midi` and `--audio` both use numeric index `0` into the currently available device lists. Run `--list-devices` to query the current 0-based MIDI input and stereo audio output lists. Name substrings are also accepted for convenience.
@@ -160,15 +161,17 @@ C++ CLI examples:
 ./build-win32/bin/ecwsynth.exe --run --midi "loopMIDI Port" --reverb 2 --chorus 1
 ```
 
-The C++ CLI accepts the same main options as the Python CLI (`--driver`, `--vxd`, `--wdm`, `--ecw`, `--wav`, `--midi-file`, `--tail`, `--test-note`, `--note`, `--velocity`, `--hold`, `--seconds`, `--reverb`, `--chorus`, `--spatial`, `--samplerate`, `--prebuffer-ms`, `--no-audio`, `--midi`, `--audio`, `--sysex`, `--run`, `--list-devices`). `--engine auto|native|unicorn` is accepted for CLI/config parity; all C++ builds run the native engine (`unicorn` is a no-op). Real-time waveOut playback prebuffers `--prebuffer-ms` milliseconds (default 100) before unpausing and queues up to 32 x 4096-frame buffers to absorb scheduler jitter.
+The C++ CLI accepts the same main options as the Python CLI (`--driver`, `--vxd`, `--wdm`, `--ecw`, `--wav`, `--midi-file`, `--tail`, `--test-note`, `--note`, `--velocity`, `--hold`, `--seconds`, `--reverb`, `--chorus`, `--spatial`, `--samplerate`, `--prebuffer-ms`, `--no-audio`, `--midi`, `--audio`, `--sysex`, `--run`, `--list-devices`). `--driver decompiled|vxd|wdm` defaults to `decompiled`; `decompiled` uses the compiled VxD engine, `vxd` uses the compiled VxD engine unless an explicit `--vxd PATH` (or config `driver=vxd` plus `vxd=PATH`) activates the mapped native VxD loader, and `wdm` maps `CTAUD2K.SYS`. `--engine auto|native|unicorn` is accepted for CLI/config parity; all C++ builds run the native engine (`unicorn` is a no-op). Real-time waveOut playback prebuffers `--prebuffer-ms` milliseconds (default 100) before unpausing and queues up to 32 x 4096-frame buffers to absorb scheduler jitter.
 
-Both the CLI and VST2 DLL resolve `driver/` assets (and `config.ini`) relative to the executable/DLL directory and its ancestors first, then the current working directory as a fallback. `config.ini` supplies defaults; CLI options override it (VST2 environment variables `ECWSYNTH_*` override it). Supported keys: `driver=vxd|wdm`, `engine=auto|native|unicorn` (`unicorn` is a no-op for all C++ builds; only the Python CLI uses Unicorn), `vxd=`, `wdm=`, `ecw=`, `midi_backend=`, `midi=`, `audio=`, `samplerate=`, `prebuffer_ms=`, `reverb=0..3`, `chorus=0..3`, `spatial=0..3`, and for the VST `gain=0..100` (percent). Relative paths in `config.ini` resolve from the config file's directory. `ECWSYNTH_CONFIG` can point at an explicit config file.
+Both the CLI and VST2 DLL resolve `driver/` assets (and `config.ini`) relative to the executable/DLL directory and its ancestors first, then the current working directory as a fallback. `config.ini` supplies defaults; CLI options override it (VST2 environment variables `ECWSYNTH_*` override it). Supported keys: `driver=decompiled|vxd|wdm` (default `decompiled`), `engine=auto|native|unicorn` (`unicorn` is a no-op for all C++ builds; only the Python CLI uses Unicorn), `vxd=`, `wdm=`, `ecw=`, `midi_backend=`, `midi=`, `audio=`, `samplerate=`, `prebuffer_ms=`, `reverb=0..3`, `chorus=0..3`, `spatial=0..3`, and for the VST `gain=0..100` (percent). Setting `driver=vxd` together with an explicit `vxd=` path (or `ECWSYNTH_DRIVER=vxd` plus `ECWSYNTH_VXD`) activates the mapped native CTAUD9X.VXD loader; omitting the path keeps the compiled VxD reconstruction. Relative paths in `config.ini` resolve from the config file's directory. `ECWSYNTH_CONFIG` can point at an explicit config file.
 
 Example `config.ini`:
 
 ```ini
 # Driver and bank (relative paths resolve from this config file)
-driver=wdm
+# driver=decompiled is the compiled CTAUD9X engine; set driver=vxd with an
+# explicit vxd= path to activate the mapped native CTAUD9X.VXD loader.
+driver=decompiled
 engine=auto
 vxd=driver/CTAUD9X.VXD
 wdm=driver/CTAUD2K.SYS
@@ -193,9 +196,9 @@ gain=100
 ### VST2 DLL (`ECWSynth.dll`)
 
 - 32-bit Windows VST 2.4 instrument (`VSTPluginMain` export, no editor UI).
-- Uses the compiled CTAUD9X VxD synth natively in-process (default), or maps `CTAUD2K.SYS` for `--driver wdm`; no worker or Unicorn dependency in the 32-bit DLL.
+- Uses the compiled CTAUD9X VxD synth natively in-process by default; setting `driver=vxd` with an explicit `vxd=`/`ECWSYNTH_VXD` path activates the mapped original VxD loader, and `--driver wdm` maps `CTAUD2K.SYS`; no worker or Unicorn dependency in the 32-bit DLL.
 - Default bank/driver lookup searches `driver/` relative to `ECWSynth.dll` and its ancestors first, then the current directory as a fallback (shared resolver with the CLI). Override with `config.ini` next to the DLL or:
-  - `ECWSYNTH_DRIVER=vxd|wdm` (default `vxd`)
+  - `ECWSYNTH_DRIVER=decompiled|vxd|wdm` (default `decompiled`)
   - `ECWSYNTH_VXD`, `ECWSYNTH_WDM`, `ECWSYNTH_ECW`
   - `ECWSYNTH_CONFIG` (explicit config.ini path)
 - Parameters: `Reverb` (0..3), `Chorus` (0..3), `Spatial` (0..3), `Gain` (0..1 linear). Chunk save/restore stores these parameters. `config.ini` initializes these parameters (and `samplerate` as the initial host-rate fallback) for hosts without a UI; `engine=unicorn` is a no-op for C++ builds. MIDI input is accepted via `processEvents` (short channel messages and GM reset SysEx); the host must be a synth host (`isSynth`, 16 MIDI input channels, 2 float outputs).
@@ -332,10 +335,10 @@ Press `Ctrl+C` to stop a realtime session.
 | `--sysex HEX` | Transmit a SysEx message at startup (hex bytes including `F0`/`F7`; repeatable). GM System On/Off is translated to driver messages. |
 | `--audio SPEC` | Audio output device index (0-based) or name substring. Default: `0`. |
 | `--samplerate HZ` | Output sample rate. Default: 22,050 if supported, else a supported rate with linear resampling. |
-| `--driver vxd\|wdm` | Synth engine: `vxd` (compiled CTAUD9X reconstruction, default) or `wdm` (runtime-mapped `CTAUD2K.SYS`). With `--engine unicorn`, `vxd` boots the original `CTAUD9X.VXD` instead. |
-| `--engine auto\|unicorn\|native` | Execution backend: `auto` (default) uses `native/bin/ecwsynth-worker.exe` when available and otherwise Unicorn; `unicorn` forces emulation; `native` requires the native worker. |
-| `--vxd PATH` | Path to `CTAUD9X.VXD` for Unicorn emulation/parity. Ignored by the native compiled VxD engine. Defaults to `driver\CTAUD9X.VXD` beside this script. |
-| `--wdm PATH` | Path to `CTAUD2K.SYS` for `--driver wdm`. Defaults to `driver\CTAUD2K.SYS` beside this script. |
+| `--driver decompiled\|vxd\|wdm` | Synth engine: `decompiled` (default; compiled CTAUD9X reconstruction through the native worker; no driver image required), `vxd` (CTAUD9X.VXD; explicit `--vxd PATH` with the native worker selects the mapped original VxD loader, otherwise the compiled reconstruction), or `wdm` (`CTAUD2K.SYS`). With `--engine unicorn`, `vxd` boots the original `CTAUD9X.VXD`; `decompiled` rejects Unicorn. |
+| `--engine auto\|unicorn\|native` | Execution backend: `auto` (default) uses `native/bin/ecwsynth-worker.exe` when available and otherwise Unicorn; `unicorn` forces emulation; `native` requires the native worker. For `--driver decompiled`, `auto` requires the native worker and never falls back to Unicorn. |
+| `--vxd PATH` | Path to `CTAUD9X.VXD`. With `--driver vxd` and the native worker it activates the mapped native VxD loader; Unicorn uses it for emulation (defaulting to `driver\CTAUD9X.VXD` when omitted). Ignored (no-op) by `--driver decompiled` and WDM. |
+| `--wdm PATH` | Path to `CTAUD2K.SYS` for `--driver wdm`. Defaults to `driver\CTAUD2K.SYS` beside this script. Ignored (no-op) by `--driver decompiled` and `--driver vxd`. |
 | `--ecw PATH` | Path to the ECW bank. Defaults to `driver\DEFAULT.ECW` beside this script. |
 | `--wav PATH` | Record to WAV while running. Live runs also play audio when available and continue until `Ctrl+C` unless `--seconds` is set. With `--midi-file`, renders offline. |
 | `--no-audio` | Do not open an audio output device. Useful with `--wav` for live capture or offline rendering. |
@@ -352,7 +355,7 @@ Press `Ctrl+C` to stop a realtime session.
 
 ## How it works
 
-Both `CTAUD9X.VXD` and `CTAUD2K.SYS` contain the ECW bank loader and software synthesizer. The native `vxd` path runs a compile-time C++ reconstruction of the VxD synth (`native/src/vxd_compiled.cpp`), including its ECW loader, MIDI/channel/voice state, sample renderer, and effects DSP. The `wdm` native path and Python Unicorn mode boot the original driver, create its synth object through minimal OS/COM/file shims, let the driver load the ECW bank, forward MIDI, and render 22,050 Hz stereo 16-bit blocks to audio or WAV. The host translates GM-reset SysEx into driver short messages (the synth engines have no general SysEx dispatcher), passes RPN 0/0 through, and controls post-effects through the renderer flags exposed as `--reverb`/`--chorus`/`--spatial`.
+Both `CTAUD9X.VXD` and `CTAUD2K.SYS` contain the ECW bank loader and software synthesizer. The default native `decompiled` path runs a compile-time C++ reconstruction of the VxD synth (`native/src/vxd_compiled.cpp`), including its ECW loader, MIDI/channel/voice state, sample renderer, and effects DSP. The mapped native VxD path (explicit `--driver vxd --vxd PATH`/config), the `wdm` native path, and Python Unicorn mode boot the original driver, create its synth object through minimal OS/COM/file shims, let the driver load the ECW bank, forward MIDI, and render 22,050 Hz stereo 16-bit blocks to audio or WAV. The host translates GM-reset SysEx into driver short messages (the synth engines have no general SysEx dispatcher), passes RPN 0/0 through, and controls post-effects through the renderer flags exposed as `--reverb`/`--chorus`/`--spatial`.
 
 The Python CLI uses Unicorn or the 32-bit C++ worker; the C++ CLI and VST2 DLL use the same native C++ core directly on 32-bit Windows, or the worker on 64-bit/POSIX CLI builds. The compiled VxD engine keeps per-instance state in its own C++ arena and is byte-identical to the Unicorn VxD path across banks, MIDI messages, and effects. The WDM path maps and relocates `CTAUD2K.SYS` per instance with a lazily committed 64 MiB arena and serializes driver execution with a process-wide mutex.
 

@@ -23,7 +23,8 @@ struct EffectsState {
 
 class SynthHost {
 public:
-    SynthHost(DriverKind kind, const std::filesystem::path& driverPath,
+    SynthHost(DriverKind kind, EngineMode mode,
+              const std::filesystem::path& driverPath,
               const std::filesystem::path& ecwPath);
 
     void sendMidi(std::uint32_t dword);

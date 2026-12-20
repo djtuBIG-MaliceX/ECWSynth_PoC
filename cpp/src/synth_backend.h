@@ -12,6 +12,12 @@ enum class DriverKind {
     wdm,
 };
 
+enum class EngineMode {
+    automatic,
+    native,
+    decompiled,
+};
+
 // Low-level native engine interface. 32-bit Windows builds implement this by
 // linking the Creative driver core directly; 64-bit builds (and POSIX builds)
 // use the 32-bit ecwsynth-worker process because the original driver code is
@@ -31,7 +37,7 @@ public:
 };
 
 std::unique_ptr<SynthBackend> createSynthBackend(
-    DriverKind kind, const std::filesystem::path& driverPath,
+    DriverKind kind, EngineMode mode, const std::filesystem::path& driverPath,
     const std::filesystem::path& ecwPath);
 
 bool directNativeBackendAvailable();

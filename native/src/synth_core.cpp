@@ -363,7 +363,8 @@ extern "C" __attribute__((noreturn)) void __cdecl ecw_import_trap(
 
 class SynthImpl {
 public:
-    SynthImpl(DriverKind kind, const std::filesystem::path& driverPath,
+    SynthImpl(DriverKind kind, EngineMode mode,
+              const std::filesystem::path& driverPath,
               const std::filesystem::path& ecwPath);
     ~SynthImpl();
 
@@ -379,6 +380,7 @@ public:
 
     Arena arena;
     DriverKind kind;
+    EngineMode engineMode;
     std::filesystem::path driverPath;
     std::filesystem::path ecwPath;
     std::filesystem::path driverDir;
@@ -1181,10 +1183,11 @@ void SynthImpl::bootWdm()
     flagsPtr = renderer ? readMem32(renderer + 0x14) : 0;
 }
 
-SynthImpl::SynthImpl(DriverKind driverKind,
+SynthImpl::SynthImpl(DriverKind driverKind, EngineMode mode,
                      const std::filesystem::path& driverFile,
                      const std::filesystem::path& ecwFile)
     : kind(driverKind)
+    , engineMode(mode)
     , driverPath(std::filesystem::absolute(driverFile))
     , ecwPath(std::filesystem::absolute(ecwFile))
     , driverDir(driverPath.parent_path())
@@ -1192,9 +1195,14 @@ SynthImpl::SynthImpl(DriverKind driverKind,
     std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
     if (!std::filesystem::exists(ecwPath))
         throw std::runtime_error("ECW bank not found: " + ecwPath.string());
-    if (kind == DriverKind::vxd) {
-        // The CTAUD9X.VXD synth path is compiled directly from the
-        // decompilation; it does not load or execute the driver image.
+    if (kind == DriverKind::wdm && engineMode == EngineMode::decompiled)
+        throw std::runtime_error("decompiled engine is only available for the VxD driver");
+    if (kind == DriverKind::vxd
+        && (engineMode == EngineMode::decompiled
+            || engineMode == EngineMode::automatic)) {
+        // The default/native-decompiled CTAUD9X.VXD path is compiled directly
+        // from the decompilation; EngineMode::native opts into mapping the
+        // original driver image through bootVxd() below.
         compiled = std::make_unique<CompiledVxdSynth>(ecwPath);
         return;
     }
@@ -1515,9 +1523,10 @@ LONG CALLBACK SynthImpl::vehEntry(PEXCEPTION_POINTERS details)
 
 class Synth::Impl {
 public:
-    Impl(DriverKind kind, const std::filesystem::path& driverPath,
+    Impl(DriverKind kind, EngineMode mode,
+         const std::filesystem::path& driverPath,
          const std::filesystem::path& ecwPath)
-        : core(kind, driverPath, ecwPath)
+        : core(kind, mode, driverPath, ecwPath)
     {
     }
 
@@ -1525,8 +1534,8 @@ public:
 };
 
 Synth::Synth(DriverKind kind, const std::filesystem::path& driverPath,
-             const std::filesystem::path& ecwPath)
-    : impl(std::make_unique<Impl>(kind, driverPath, ecwPath))
+             const std::filesystem::path& ecwPath, EngineMode mode)
+    : impl(std::make_unique<Impl>(kind, mode, driverPath, ecwPath))
 {
 }
 

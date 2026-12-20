@@ -1,8 +1,9 @@
 """Native (non-Unicorn) backend for the Creative ECW software synthesizer.
 
 The 32-bit driver code runs in a small native Windows helper process
-(``native/bin/ecwsynth-worker.exe``) that maps the driver image at 0x30000000,
-implements the same service/file shims natively, and speaks a tiny binary
+(``native/bin/ecwsynth-worker.exe``). The worker supports the compiled CTAUD9X
+reconstruction (default for VxD), or an explicitly selected driver-image path
+(``EngineMode::native``) for the mapped VxD/WDM shims. It speaks a tiny binary
 protocol over stdin/stdout. On POSIX systems the worker can be launched through
 Wine when available.
 """
@@ -74,21 +75,30 @@ def _worker_path(path: str) -> str:
 
 class NativeSynth(CreativeSynth):
     driver_kind = "vxd"
+    engine_mode = "decompiled"
 
     def __init__(
         self,
         driver_path: str | None = None,
         ecw_path: str | None = None,
         driver_kind: str | None = None,
+        engine_mode: str | None = None,
     ):
         kind = driver_kind or self.driver_kind
         if kind not in ("vxd", "wdm"):
             raise ValueError(f"unknown native driver kind {kind!r}")
+        mode = engine_mode or self.engine_mode
+        if mode == "automatic":
+            mode = "auto"
+        if mode not in ("auto", "native", "decompiled"):
+            raise ValueError(f"unknown native engine mode {mode!r}")
+        if kind == "wdm" and mode == "decompiled":
+            raise ValueError("decompiled engine is only available for the VxD driver")
         if driver_path is None:
             driver_path = DEFAULT_VXD if kind == "vxd" else DEFAULT_WDM
         if ecw_path is None:
             ecw_path = DEFAULT_ECW
-        if kind != "vxd" and not os.path.exists(driver_path):
+        if (kind == "wdm" or mode == "native") and not os.path.exists(driver_path):
             raise FileNotFoundError(f"driver not found: {driver_path}")
         if not os.path.exists(ecw_path):
             raise FileNotFoundError(f"ECW bank not found: {ecw_path}")
@@ -100,6 +110,7 @@ class NativeSynth(CreativeSynth):
                 "ECWSYNTH_NATIVE_WORKER to ecwsynth-worker.exe"
             )
         self.driver_kind = kind
+        self.engine_mode = mode
         self._proc = None
         self._stdin = None
         self._stdout = None
@@ -113,6 +124,7 @@ class NativeSynth(CreativeSynth):
                     kind,
                     _worker_path(driver_path),
                     _worker_path(ecw_path),
+                    mode,
                 ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -250,7 +262,9 @@ class NativeSynth(CreativeSynth):
 
 class NativeCreativeSynth(NativeSynth):
     driver_kind = "vxd"
+    engine_mode = "decompiled"
 
 
 class NativeCreativeWdmSynth(NativeSynth):
     driver_kind = "wdm"
+    engine_mode = "native"

@@ -11,13 +11,22 @@ enum class DriverKind {
     wdm,
 };
 
+enum class EngineMode {
+    automatic,  // vxd -> compiled reconstruction; wdm -> mapped driver image
+    native,     // map/execute the driver image (CTAUD9X.VXD or CTAUD2K.SYS)
+    decompiled, // compiled CTAUD9X.VXD reconstruction (VxD only)
+};
+
 // Native execution of the Creative ECW software synthesizer.
-// DriverKind::vxd runs the compile-time CTAUD9X.VXD reconstruction (no driver
-// image is loaded); DriverKind::wdm maps and executes CTAUD2K.SYS at runtime.
+// EngineMode::automatic uses the compiled CTAUD9X.VXD reconstruction for the
+// VxD driver and maps CTAUD2K.SYS for WDM. EngineMode::native maps and executes
+// the requested driver image; EngineMode::decompiled explicitly uses the
+// compile-time VxD reconstruction without loading a driver image.
 class Synth {
 public:
     Synth(DriverKind kind, const std::filesystem::path& driverPath,
-          const std::filesystem::path& ecwPath);
+          const std::filesystem::path& ecwPath,
+          EngineMode mode = EngineMode::automatic);
     ~Synth();
 
     Synth(const Synth&) = delete;

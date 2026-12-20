@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Command-line Creative S/W Synth host.
 
-Runs the original Creative AudioPCI software synthesizer ECW engine in Unicorn
-(CTAUD9X.VXD or the WDM CTAUD2K.SYS equivalent), accepts MIDI through
-python-rtmidi (WinMM, CoreMIDI, ALSA/JACK), and plays the rendered 22.05 kHz
-stereo output through sounddevice/PortAudio.
+Runs the compiled CTAUD9X decomposition (--driver decompiled or native VxD),
+the original Creative AudioPCI software synthesizer ECW engine in Unicorn
+(CTAUD9X.VXD or the WDM CTAUD2K.SYS equivalent), or the native WDM worker,
+accepts MIDI through python-rtmidi (WinMM, CoreMIDI, ALSA/JACK), and plays the
+rendered 22.05 kHz stereo output through sounddevice/PortAudio.
 """
 
 from __future__ import annotations
@@ -480,6 +481,9 @@ Examples:
   synth_cli.py --engine native --driver wdm --wav wdm.wav --test-note --no-audio
       Run the driver code natively in ecwsynth-worker.exe instead of Unicorn.
 
+  synth_cli.py --driver decompiled --wav decompiled.wav --test-note --no-audio
+      Use the explicit compiled CTAUD9X decompilation through the native worker.
+
   synth_cli.py --test-note --seconds 2 --note 60 --velocity 100 --hold 0.8
       Play a scheduled test note without MIDI input.
 
@@ -506,10 +510,11 @@ Examples:
         prog="synth_cli.py",
         usage="python synth_cli.py [options]",
         description=(
-            "Creative S/W Synth CLI host. Runs CTAUD9X.VXD or CTAUD2K.SYS "
-            "(--driver wdm) in Unicorn or natively via ecwsynth-worker.exe, "
-            "loads DEFAULT.ECW through the driver's own loader, accepts MIDI "
-            "input, and plays 22,050 Hz stereo output or writes a WAV file."
+            "Creative S/W Synth CLI host. Runs CTAUD9X.VXD or CTAUD2K.SYS in "
+            "Unicorn, or the compiled CTAUD9X reconstruction and WDM driver "
+            "natively via ecwsynth-worker.exe, loads DEFAULT.ECW through the "
+            "driver's own loader, accepts MIDI input, and plays 22,050 Hz "
+            "stereo output or writes a WAV file."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=epilog,
@@ -517,9 +522,13 @@ Examples:
     driver = parser.add_argument_group("Driver / bank options")
     driver.add_argument(
         "--driver",
-        default="vxd",
-        choices=("vxd", "wdm"),
-        help="Synth driver engine to run: vxd (CTAUD9X.VXD, default) or wdm (CTAUD2K.SYS)",
+        default="decompiled",
+        choices=("decompiled", "vxd", "wdm"),
+        help=(
+            "Synth driver/engine: decompiled (compiled CTAUD9X reconstruction, default; "
+            "native worker only), vxd (CTAUD9X.VXD; explicit --vxd selects the mapped "
+            "native loader), or wdm (CTAUD2K.SYS)"
+        ),
     )
     driver.add_argument(
         "--engine",
@@ -533,11 +542,12 @@ Examples:
     )
     driver.add_argument(
         "--vxd",
-        default=DEFAULT_VXD,
+        default=None,
         metavar="PATH",
         help=(
-            "Path to CTAUD9X.VXD for Unicorn VxD emulation; ignored by the "
-            f"native compiled VxD engine (default: {DEFAULT_VXD})"
+            "Path to CTAUD9X.VXD. Supplying it with --driver vxd activates the "
+            "mapped native VxD loader; Unicorn uses it for emulation. Ignored by "
+            f"--driver decompiled and WDM (default for Unicorn: {DEFAULT_VXD})"
         ),
     )
     driver.add_argument(
@@ -745,30 +755,75 @@ def main(argv=None):
                 return 2
         native_available = native_worker_available()
         engine = args.engine
-        if engine == "auto":
-            engine = "native" if native_available else "unicorn"
-        elif engine == "native" and not native_available:
-            print(
-                "Native engine requested but ecwsynth-worker.exe was not found. "
-                "Build native/ (see README) or set ECWSYNTH_NATIVE_WORKER.",
-                file=sys.stderr,
-            )
-            return 2
+        worker_mode = None
+        explicit_vxd = args.vxd is not None
+        if args.driver == "decompiled":
+            if engine == "unicorn":
+                print(
+                    "The decompiled driver is the compiled native reconstruction; "
+                    "use --engine auto or --engine native.",
+                    file=sys.stderr,
+                )
+                return 2
+            if not native_available:
+                print(
+                    "Decompiled driver requested but ecwsynth-worker.exe was not found. "
+                    "Build native/ (see README) or set ECWSYNTH_NATIVE_WORKER.",
+                    file=sys.stderr,
+                )
+                return 2
+            engine = "native"
+            worker_mode = "decompiled"
+        elif args.driver == "wdm":
+            if engine == "auto":
+                engine = "native" if native_available else "unicorn"
+            elif engine == "native" and not native_available:
+                print(
+                    "Native engine requested but ecwsynth-worker.exe was not found. "
+                    "Build native/ (see README) or set ECWSYNTH_NATIVE_WORKER.",
+                    file=sys.stderr,
+                )
+                return 2
+            if engine == "native":
+                worker_mode = "native"
+        else:
+            if engine == "auto":
+                engine = "native" if native_available else "unicorn"
+            elif engine == "native" and not native_available:
+                print(
+                    "Native engine requested but ecwsynth-worker.exe was not found. "
+                    "Build native/ (see README) or set ECWSYNTH_NATIVE_WORKER.",
+                    file=sys.stderr,
+                )
+                return 2
+            if engine == "native":
+                worker_mode = "native" if explicit_vxd else "decompiled"
+
         if args.driver == "wdm":
             driver_label = os.path.basename(args.wdm) or "CTAUD2K.SYS"
             synth_cls = NativeCreativeWdmSynth if engine == "native" else CreativeWdmSynth
             driver_path = args.wdm
+        elif args.driver == "decompiled":
+            driver_label = "compiled CTAUD9X synth (decompiled)"
+            synth_cls = NativeCreativeSynth
+            # --vxd and --wdm are deliberately ignored for the decompiled engine.
+            driver_path = None
         else:
-            driver_label = (
-                "compiled CTAUD9X synth" if engine == "native"
-                else (os.path.basename(args.vxd) or "CTAUD9X.VXD")
-            )
+            if engine == "native" and explicit_vxd:
+                driver_label = os.path.basename(args.vxd) or "CTAUD9X.VXD"
+            elif engine == "native":
+                driver_label = "compiled CTAUD9X synth"
+            else:
+                driver_label = os.path.basename(args.vxd) if args.vxd else "CTAUD9X.VXD"
             synth_cls = NativeCreativeSynth if engine == "native" else CreativeSynth
             driver_path = args.vxd
         print(f"Loading {driver_label} ({engine}) and ECW bank...", file=sys.stderr)
         t0 = time.monotonic()
         try:
-            synth = synth_cls(driver_path, ecw)
+            if engine == "native":
+                synth = synth_cls(driver_path, ecw, engine_mode=worker_mode)
+            else:
+                synth = synth_cls(driver_path, ecw)
         except Exception as exc:
             print(f"Synth load error: {exc}", file=sys.stderr)
             print("Run with --help for all supported arguments.", file=sys.stderr)

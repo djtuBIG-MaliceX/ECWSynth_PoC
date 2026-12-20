@@ -463,19 +463,29 @@ int runCli(int argc, char** argv)
         midiName = midiDevice.name;
     }
 
-    const auto vxdPath = options.vxd
+    const bool wdm = options.driver == "wdm";
+    const bool decompiled = options.driver == "decompiled";
+    const bool explicitVxd = !decompiled && options.vxd.has_value();
+    const auto vxdPath = explicitVxd
         ? std::filesystem::path(*options.vxd)
         : resolveDefaultAsset("driver/CTAUD9X.VXD");
-    const auto wdmPath = options.wdm
+    const auto wdmPath = wdm && options.wdm
         ? std::filesystem::path(*options.wdm)
         : resolveDefaultAsset("driver/CTAUD2K.SYS");
     const auto ecwPath = options.ecw
         ? std::filesystem::path(*options.ecw)
         : resolveDefaultAsset("driver/DEFAULT.ECW");
-    const bool wdm = options.driver == "wdm";
+    const EngineMode engineMode = wdm
+        ? EngineMode::native
+        : ((options.driver == "vxd" && explicitVxd)
+               ? EngineMode::native
+               : EngineMode::decompiled);
     const auto driverPath = wdm ? wdmPath : vxdPath;
-    const auto driverLabel = wdm ? baseName(pathToString(driverPath))
-                                 : std::string("compiled CTAUD9X synth");
+    const auto driverLabel = wdm
+        ? baseName(pathToString(driverPath))
+        : (engineMode == EngineMode::native
+               ? baseName(pathToString(driverPath))
+               : std::string("compiled CTAUD9X synth"));
 
     std::unique_ptr<SynthHost> synth;
     try {
@@ -485,7 +495,8 @@ int runCli(int argc, char** argv)
                   << ") and ECW bank...\n";
         const auto t0 = std::chrono::steady_clock::now();
         synth = std::make_unique<SynthHost>(
-            wdm ? DriverKind::wdm : DriverKind::vxd, driverPath, ecwPath);
+            wdm ? DriverKind::wdm : DriverKind::vxd, engineMode, driverPath,
+            ecwPath);
         const double elapsed = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t0).count();
         std::cerr << "Synth ready in " << elapsed
