@@ -332,8 +332,8 @@ Press `Ctrl+C` to stop a realtime session.
 | `--sysex HEX` | Transmit a SysEx message at startup (hex bytes including `F0`/`F7`; repeatable). GM System On/Off is translated to driver messages. |
 | `--audio SPEC` | Audio output device index (0-based) or name substring. Default: `0`. |
 | `--samplerate HZ` | Output sample rate. Default: 22,050 if supported, else a supported rate with linear resampling. |
-| `--driver vxd|wdm` | Synth driver engine: `vxd` (`CTAUD9X.VXD`, default) or `wdm` (`CTAUD2K.SYS`). |
-| `--engine auto|unicorn|native` | Execution backend: `auto` (default) uses `native/bin/ecwsynth-worker.exe` when available and otherwise Unicorn; `unicorn` forces emulation; `native` requires the native worker. |
+| `--driver vxd\|wdm` | Synth driver engine: `vxd` (`CTAUD9X.VXD`, default) or `wdm` (`CTAUD2K.SYS`). |
+| `--engine auto\|unicorn\|native` | Execution backend: `auto` (default) uses `native/bin/ecwsynth-worker.exe` when available and otherwise Unicorn; `unicorn` forces emulation; `native` requires the native worker. |
 | `--vxd PATH` | Path to `CTAUD9X.VXD` for `--driver vxd`. Defaults to `driver\CTAUD9X.VXD` beside this script. |
 | `--wdm PATH` | Path to `CTAUD2K.SYS` for `--driver wdm`. Defaults to `driver\CTAUD2K.SYS` beside this script. |
 | `--ecw PATH` | Path to the ECW bank. Defaults to `driver\DEFAULT.ECW` beside this script. |
