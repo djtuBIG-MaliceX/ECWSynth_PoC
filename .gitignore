@@ -1,0 +1,15 @@
+__pycache__/
+build/
+build-*/
+bin/
+.vscode/
+*.exe
+*.vxd
+*.dll
+*.sys
+*.ecw
+*.flac
+*.wav
+*.mp3
+*.zip
+

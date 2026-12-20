@@ -21,9 +21,9 @@ namespace ecw {
 namespace {
 
 constexpr std::uint32_t kLinkedBase = 0x10000;
-constexpr std::uint32_t kImageBase = 0x10000000;
-constexpr std::uint32_t kArenaBase = 0x20000000;
-constexpr std::uint32_t kImportStubBase = 0x25000000;
+constexpr std::uint32_t kImageBase = 0x30000000;
+constexpr std::uint32_t kArenaBase = 0x40000000;
+constexpr std::uint32_t kImportStubBase = 0x48000000;
 constexpr std::uint32_t kBlockBytes = 1024;
 constexpr std::size_t kArenaBytes = 64u * 1024u * 1024u;
 constexpr std::uint32_t kMappedDelta = kImageBase - kLinkedBase;
@@ -931,7 +931,7 @@ void SynthImpl::mapImage(const std::vector<std::uint8_t>& image)
         if (memory != nullptr)
             VirtualFree(memory, 0, MEM_RELEASE);
         throw std::runtime_error(
-            "cannot map driver image at fixed address 0x10000000");
+            "cannot map driver image at fixed address 0x30000000");
     }
     std::memcpy(memory, image.data(), image.size());
     FlushInstructionCache(GetCurrentProcess(), memory, image.size());

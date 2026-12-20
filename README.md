@@ -2,9 +2,15 @@
 
 **WARNING: This is a **proof-of-concept** codebase and is not intended for serious production use.**
 
-ECWSynth is a cross-platform command-line host for the Creative S/W Synth / Ensoniq AudioPCI 64 / SB PCI 128 **MIDI software synthesizer**. This repo exists and is intended for use without having to fire up an old Win9x virtual machine, emulator or your old box from the 90s/early 2000s.
+ECWSynth is a cross-platform host for the Creative S/W Synth / Ensoniq AudioPCI 64 / SB PCI 128 **MIDI software synthesizer**. This repo exists and is intended for use without having to fire up an old Win9x virtual machine, emulator or your old box from the 90s/early 2000s.
 
-The way this works is it takes the original Creative driver code and runs it either inside an emulated x86 environment (Unicorn) or natively in a process-isolated 32-bit Windows worker (`native/bin/ecwsynth-worker.exe`). Both the Win9x VxD (`CTAUD9X.VXD`, default) and the WDM driver (`CTAUD2K.SYS`, selectable with `--driver wdm`) contain the ECW sample-bank loader and software synthesizer; either driver loads and parses `DEFAULT.ECW` itself. There is no reimplemented ECW parser in this project. MIDI input is taken from a live MIDI port through `python-rtmidi` (WinMM on Windows, CoreMIDI on macOS, ALSA/JACK on Linux) or a Standard MIDI File. The rendered 22,050 Hz stereo PCM is sent to a sounddevice/PortAudio output device and/or captured to a WAV file.
+The way this works is it takes the original Creative driver code and runs it either inside an emulated x86 environment (Unicorn) or natively in a 32-bit Windows process (direct-linked into the C++ CLI/VST2, or via `native/bin/ecwsynth-worker.exe` for the Python CLI and 64-bit/POSIX C++ CLI builds). Both the Win9x VxD (`CTAUD9X.VXD`, default) and the WDM driver (`CTAUD2K.SYS`, selectable with `--driver wdm`) contain the ECW sample-bank loader and software synthesizer; either driver loads and parses `DEFAULT.ECW` itself. There is no reimplemented ECW parser in this project. MIDI input is taken from a live MIDI port through `python-rtmidi` (WinMM on Windows, CoreMIDI on macOS, ALSA/JACK on Linux) or a Standard MIDI File. The rendered 22,050 Hz stereo PCM is sent to an audio output device and/or captured to a WAV file.
+
+Front-ends provided:
+
+- **Python CLI** (`synth_cli.py`) — Unicorn or native-worker backend, existing behavior unchanged.
+- **C++ CLI** (`ecwsynth`) — native C++ port with a direct-linked 32-bit Windows build (no worker) and worker-backed 64-bit/POSIX builds; supports live MIDI/audio and offline WAV/MIDI-file rendering.
+- **VST2 instrument** (`ECWSynth.dll`) — 32-bit Windows VST 2.4 DLL built directly against the native core.
 
 `CTAUDFX.DLL` is Creative's DirectX/DMO effects plug-in ("Creative SB FX Plug-in"), not the WDM wavetable synth. The WDM synth engine lives in `CTAUD2K.SYS`.
 
@@ -62,6 +68,68 @@ python -m venv .venv
 Debian/Ubuntu systems may also need PortAudio and ALSA/JACK development headers if `python-rtmidi` must build from source: `sudo apt install libportaudio2 libasound2-dev libjack-jackd2-dev`.
 
 `python synth_cli.py --run` also works with your system Python: if a required module is missing, the script automatically re-executes itself with the local `.venv` interpreter when one exists.
+
+## C++ CLI and VST2 DLL
+
+The root `CMakeLists.txt` builds the C++ host. Use MinGW-w64 i686 for the recommended 32-bit Windows build:
+
+```bash
+# 32-bit Windows: direct-linked CLI + 32-bit VST2 DLL + native worker for Python
+cmake -S . -B build-win32 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ \
+  -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc
+cmake --build build-win32 -j4
+```
+
+Outputs:
+
+- `build-win32/bin/ecwsynth.exe` — 32-bit C++ CLI linked directly against the native driver core.
+- `build-win32/bin/ECWSynth.dll` — 32-bit Windows VST2 instrument (VST 2.4 ABI).
+- `native/bin/ecwsynth-worker.exe` — 32-bit worker used by Python and 64-bit/POSIX CLI builds.
+
+A 64-bit Windows CLI build compiles without the 32-bit core and runs the 32-bit worker (`ecwsynth-worker.exe`). It has **no Unicorn fallback**: if the worker cannot be found/started, the CLI fails to start. The VST2 DLL is only built for 32-bit Windows targets.
+
+```bash
+# 64-bit Windows worker-mode CLI (requires native/bin/ecwsynth-worker.exe)
+cmake -S . -B build-win64 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++
+cmake --build build-win64 -j4
+```
+
+Linux/macOS builds are supported for the CLI (the VST2 target is Windows-only). On POSIX the 32-bit worker is run under Wine (`wine`/`wine64`) and uses the same fixed-address native core:
+
+```bash
+# Debian/Ubuntu may need libasound2-dev for live ALSA audio/MIDI
+cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
+cmake --build build-linux -j4
+```
+
+C++ CLI examples:
+
+```bash
+# Offline test note to WAV (32-bit direct or worker-backed depending on build)
+./build-win32/bin/ecwsynth.exe --driver wdm --wav out.wav --test-note --seconds 1.0 --no-audio
+
+# Standard MIDI File offline render
+./build-win32/bin/ecwsynth.exe --wav song.wav --midi-file song.mid --no-audio
+
+# Live MIDI/audio (--midi/--audio indices or substrings from --list-devices)
+./build-win32/bin/ecwsynth.exe --list-devices
+./build-win32/bin/ecwsynth.exe --run --midi "loopMIDI Port" --reverb 2 --chorus 1
+```
+
+The C++ CLI accepts the same main options as the Python CLI (`--driver`, `--vxd`, `--wdm`, `--ecw`, `--wav`, `--midi-file`, `--tail`, `--test-note`, `--note`, `--velocity`, `--hold`, `--seconds`, `--reverb`, `--chorus`, `--spatial`, `--samplerate`, `--no-audio`, `--midi`, `--audio`, `--sysex`, `--run`, `--list-devices`). `--engine auto|native` selects native; `--engine unicorn` is Python-only and is rejected by the C++ CLI.
+
+### VST2 DLL (`ECWSynth.dll`)
+
+- 32-bit Windows VST 2.4 instrument (`VSTPluginMain` export, no editor UI).
+- Uses the real Creative driver directly in-process; no worker or Unicorn dependency in the 32-bit DLL.
+- Default bank/driver lookup searches `driver/` relative to the current directory and ancestors of the DLL, so keeping `ECWSynth.dll` in or below the project tree works. Override with:
+  - `ECWSYNTH_DRIVER=vxd|wdm` (default `vxd`)
+  - `ECWSYNTH_VXD`, `ECWSYNTH_WDM`, `ECWSYNTH_ECW`
+- Parameters: `Reverb` (0..3), `Chorus` (0..3), `Spatial` (0..3), `Gain` (0..1 linear). Chunk save/restore stores these parameters. MIDI input is accepted via `processEvents` (short channel messages and GM reset SysEx); the host must be a synth host (`isSynth`, 16 MIDI input channels, 2 float outputs).
+- The synthetic sample rate is resampled from 22,050 Hz to the host rate set via `effSetSampleRate`.
+- VST2 currently supports one in-process synth instance per host process because the native driver image/arena use fixed addresses. A second simultaneous instance needs a worker/process architecture (future work).
 
 ## Quick start
 
@@ -244,7 +312,7 @@ Press `Ctrl+C` to stop a realtime session.
 5. Calls the driver's render routine to produce 256-frame stereo 16-bit blocks at 22,050 Hz.
 6. Writes those blocks to the audio device or a WAV file.
 
-The **native engine** (`native/`) implements the same driver shims in C++ instead of Python/Unicorn. `native/src/synth_core.cpp` is the reusable `ecw_synth.h` core (`Synth::Impl::create/start/sendMidi/setEffects/render`), with `native/src/image_loader.cpp` loading either the LE VxD or the relocated PE WDM driver. The driver image is mapped at fixed `0x10000000`, the synth/object arena at `0x20000000`, and import stubs at `0x25000000`, so heap and object pointers are deterministic across processes. `ecwsynth-worker.exe` wraps the core in a line/binary stdio protocol; `native_engine.py` is the Python client and exposes the same `CreativeSynth` interface as the Unicorn classes. The native worker does not link Unicorn or Python and is intended as the reusable base for a future VST/plugin loader.
+The **native engine** (`native/`) implements the same driver shims in C++ instead of Python/Unicorn. `native/src/synth_core.cpp` is the reusable `ecw_synth.h` core (`Synth::Impl::create/start/sendMidi/setEffects/render`), with `native/src/image_loader.cpp` loading either the LE VxD or the relocated PE WDM driver. The driver image is mapped at fixed `0x30000000`, the synth/object arena at `0x40000000`, and import stubs at `0x48000000`, so heap and object pointers are deterministic across processes. `ecwsynth-worker.exe` wraps the core in a line/binary stdio protocol; `native_engine.py` is the Python client and exposes the same `CreativeSynth` interface as the Unicorn classes. The native worker does not link Unicorn or Python and is intended as the reusable base for a future VST/plugin loader.
 
 For the same ECW bank, MIDI input, and effect flags, the VxD and WDM engines produce identical PCM output in verification runs, and the native and Unicorn backends are byte-identical (including software effects and the 8 MB ECW bank).
 
@@ -266,6 +334,9 @@ Short MIDI messages supported by the host path include notes, control changes, p
 | `native/src/image_loader.cpp` | LE and PE image loaders, relocations/fixups, and import parsing. |
 | `native/src/worker_main.cpp` | Stdio request/response worker entry point. |
 | `native/src/x86_helpers.S` | i386 relocatable-import stubs and VxD int20 dispatch helpers. |
+| `CMakeLists.txt` | Root C++ build: `ecwsynth` CLI, 32-bit `ECWSynth.dll` VST2, and optional worker target. |
+| `cpp/src/` | C++ CLI host, backend (direct/worker), option parser, WAV writer, SMF parser, audio/MIDI backends. |
+| `cpp/vst2/` | Minimal independent VST 2.4 ABI header and 32-bit Windows VST2 plugin wrapper. |
 | `driver/CTAUD9X.VXD` | Creative AudioPCI VxD used by the emulator. |
 | `driver/CTAUD2K.SYS` | Creative WDM driver used with `--driver wdm`. |
 | `driver/DEFAULT.ECW` | Default ECW sound bank loaded by the driver. |
@@ -293,12 +364,26 @@ If no sound is produced:
    ```
 5. Check driver/bank paths with `--vxd`/`--wdm` and `--ecw`. The internal addresses and file API behavior are currently specific to `CTAUD9X.VXD` and `CTAUD2K.SYS`. Try `--driver wdm` to compare against the VxD engine.
 
+C++ CLI/VST smoke checks:
+
+```powershell
+# 32-bit direct CLI should produce byte-identical WAV to Python native engine
+.\build-win32\bin\ecwsynth.exe --driver wdm --wav cpp.wav --test-note --seconds 0.4 --reverb 2 --chorus 1 --spatial 1 --no-audio
+.venv\Scripts\python.exe synth_cli.py --driver wdm --engine native --wav py.wav --test-note --seconds 0.4 --reverb 2 --chorus 1 --spatial 1 --no-audio
+fc /b cpp.wav py.wav
+
+# 64-bit CLI must use the worker and fail cleanly when it is unavailable
+.\build-win64\bin\ecwsynth.exe --driver wdm --wav cpp64.wav --test-note --seconds 0.4 --no-audio
+$env:ECWSYNTH_NATIVE_WORKER = "C:\does\not\exist\ecwsynth-worker.exe"
+.\build-win64\bin\ecwsynth.exe --test-note --seconds 0.1 --wav x.wav --no-audio
+```
+
 Linux notes:
 
 - Offline rendering, `--test-note`, and MIDI-file rendering use only Python/Unicorn/numpy (or the native worker) and work without a sound card.
 - On Linux/macOS, the native worker requires Wine (`wine` or `wine64`) and a worker binary built for 32-bit Windows. If Wine or the worker is unavailable, use `--engine unicorn` or let `auto` fall back to Unicorn. Cross-compile with `i686-w64-mingw32-g++`/`i686-w64-mingw32-gcc` and `-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc`.
 - Verified in Debian 13 WSL with Wine 10 and a WSL-cross-compiled worker: VxD/WDM native output, effects, and the 8 MB ECW bank are byte-identical to the Windows native worker and Unicorn path.
-- The native worker maps the driver and arena at fixed per-process addresses; it runs as a dedicated child process so multiple instances/plugin hosts do not share those addresses.
+- The native worker/CLI/VST core maps the driver image at `0x30000000`, the arena at `0x40000000`, and import stubs at `0x48000000`. The Python CLI and 64-bit/POSIX C++ CLI use a dedicated 32-bit worker process so multiple instances do not share those addresses; the 32-bit C++ CLI and VST2 DLL link the core directly and therefore support one synth instance per process.
 - Live MIDI uses RtMidi with ALSA by default. A JACK build can also be used when the installed `python-rtmidi` package exposes it; backend probing chooses an API with available ports.
 - If ALSA reports `open /dev/snd/seq failed`, the system has no ALSA sequencer endpoint. Enable/load ALSA sequencing, use JACK/virtual MIDI, or test with `--test-note`/`--midi-file` first.
 - If `sounddevice` reports `PortAudio library not found`, install PortAudio (`libportaudio2` on Debian/Ubuntu).

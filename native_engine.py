@@ -1,7 +1,7 @@
 """Native (non-Unicorn) backend for the Creative ECW software synthesizer.
 
 The 32-bit driver code runs in a small native Windows helper process
-(``native/bin/ecwsynth-worker.exe``) that maps the driver image at 0x10000000,
+(``native/bin/ecwsynth-worker.exe``) that maps the driver image at 0x30000000,
 implements the same service/file shims natively, and speaks a tiny binary
 protocol over stdin/stdout. On POSIX systems the worker can be launched through
 Wine when available.
