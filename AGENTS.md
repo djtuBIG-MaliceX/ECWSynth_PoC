@@ -27,7 +27,7 @@ Two layers:
 3. **`cpp/` + root `CMakeLists.txt` — C++ CLI and 32-bit Windows VST2**
    - `ecwsynth` CLI: 32-bit Windows builds link `ecw_synth_core` directly (`ECW_DIRECT_NATIVE`); 64-bit Windows and POSIX builds use the same binary worker protocol via `WorkerSynth` (Windows: `ecwsynth-worker.exe`; POSIX: Wine + `winepath`/`Z:` conversion). The C++ CLI has no Unicorn fallback; a 64-bit/POSIX build fails to start if the worker (or Wine) is unavailable.
    - C++ CLI implements equivalent options, offline MIDI-file/test-note WAV rendering (matching Python WAV bytes), and platform live MIDI/audio: Windows WinMM MIDI + waveOut; Linux ALSA sequencer + ALSA PCM (optional at compile time); macOS CoreMIDI + AudioQueue.
-   - `ECWSynth.dll` VST2 (`cpp/vst2/plugin.cpp`, `cpp/vst2/vst2_abi.h`): 32-bit Windows MODULE, links `ecw_synth_core`, independent VST 2.4 ABI header (no Steinberg SDK), synth with 4 parameters (reverb/chorus/spatial/gain), chunk save/restore, MIDI/GM-reset SysEx, linear resampling from 22050 Hz to host rate. VST2 is only built for 32-bit Windows; single in-process instance because the core uses fixed mappings.
+   - `ECWSynth.dll` VST2 (`cpp/vst2/plugin.cpp`, `cpp/vst2/vst2_abi.h`): 32-bit Windows MODULE, links `ecw_synth_core`, independent VST 2.4 ABI header (no Steinberg SDK), synth with 4 parameters (reverb/chorus/spatial/gain), chunk save/restore, MIDI/GM-reset SysEx, linear resampling from 22050 Hz to host rate. VST2 is only built for 32-bit Windows; supports simultaneous in-process synth instances with no fixed cap (VST MIDI Driver creates 2, foo_midi creates 3) using per-instance relocated image/arena mappings and a global driver-execution mutex.
 
 The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a driver audio block of **256 frames = 1024 bytes**. With effect flags at 0 the dry output is mono content duplicated to both channels (`L == R`); enabling chorus/spatializer/reverb makes channels differ.
 
@@ -41,7 +41,7 @@ The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a 
 | `native_engine.py` | `native_worker_command` (native/bin worker, `ECWSYNTH_NATIVE_WORKER`, Wine on POSIX); `_worker_path`; `NativeSynth` stdio client; `NativeCreativeSynth` / `NativeCreativeWdmSynth` |
 | `native/CMakeLists.txt` | MinGW-w64 i686 CMake build for `ecwsynth-worker.exe` (`-mstackrealign`, static C++ runtime, freestanding x86 helpers) |
 | `native/src/ecw_synth.h` | Reusable `Synth::Impl` API (`create`, `start`, `sendMidi`, `setEffects`, `render`, `rendererFlags`) for worker/VST reuse |
-| `native/src/synth_core.cpp` | Native arena at fixed `0x40000000`, driver image at fixed `0x30000000`, import stubs at `0x48000000`; VxD/WDM boot, COM/COS/import/int20 shims, MIDI/render paths |
+| `native/src/synth_core.cpp` | Native arena/image mapped per instance via `VirtualAlloc` (preferred `0x40000000`/`0x30000000` for the first instance), dynamic import stubs; VxD/WDM boot, COM/COS/import/int20 shims, MIDI/render paths |
 | `native/src/image_loader.cpp` | LE loader with base relocations/fixups and PE loader with base relocations, import parsing, `PeImage` |
 | `native/src/worker_main.cpp` | Stdio protocol (`BOOT`, `MIDI`, `SYSEX`, `EFFECTS`, `GET_FLAGS`, `RENDER`, `CLOSE`) for the Python client |
 | `native/src/x86_helpers.S` | i386 import stubs, 16-bit thunk/int20 dispatch helpers (`-mstackrealign` ABI) |
@@ -59,11 +59,11 @@ The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a 
 | `midiio.py` | `rtmidi_import_error`; `available_midi_backends`; `resolve_midi_backend`; polling `RtMidiInput` (short + SysEx); `open_midi_input`; `list_midi_inputs`/`select_midi_input` |
 | `le_image.py` | LE/MZ loader + relocation/fixup application (`load_le(vxd_path, BASE)`) |
 | `pe_image.py` | 32-bit PE image loader + import table parser (`load_pe(path, BASE)`) |
-| `driver/CTAUD9X.VXD` | Bundled VxD image; default engine (`--driver vxd`). |
-| `driver/CTAUD2K.SYS` | Bundled WDM driver image (`--driver wdm`). |
-| `driver/DEFAULT.ECW` | Bundled default 2 MB ECW bank loaded by the driver. |
-| `driver/Eapci4m.ecw` | Bundled 4 MB ECW bank; selected with `--ecw`. |
-| `driver/eapci8m.ecw` | Bundled 8 MB ECW bank; selected with `--ecw`. Requires the enlarged emulated heap. |
+| `driver/CTAUD9X.VXD` | Source driver VxD image; default engine (`--driver vxd`). |
+| `driver/CTAUD2K.SYS` | Source driver WDM image (`--driver wdm`). |
+| `driver/DEFAULT.ECW` | Source driver default 2 MB ECW bank loaded by the driver. |
+| `driver/Eapci4m.ecw` | Source driver 4 MB ECW bank; selected with `--ecw`. |
+| `driver/eapci8m.ecw` | Source driver 8 MB ECW bank; selected with `--ecw`. Requires the enlarged emulated heap. |
 | `pyproject.toml` | Project metadata/dependencies (`capstone`, `mido`, `numpy`, `python-rtmidi`, `sounddevice`, `unicorn`); `[tool.uv] package = false` so uv treats it as a virtual project. |
 | `uv.lock` | uv lockfile for the dependency graph. |
 
@@ -73,15 +73,16 @@ The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a 
 
 ## Native worker layout (`native/src/synth_core.cpp`)
 
-The native worker is a 32-bit Windows process with deterministic fixed mappings:
+The native worker is a 32-bit Windows process with per-instance `VirtualAlloc` mappings (the first instance prefers the historical canonical layout for byte-identical parity):
 
-| Region | Constant | Value |
+| Region | Constant / slot | Value |
 |---|---|---|
-| Driver image (VxD or relocated PE) | `kImageBase` | `0x30000000` (linked base delta `0x2FFF0000` from `0x10000`) |
-| Synth/object arena | `kArenaBase` | `0x40000000`–`0x44000000` (64 MiB) |
-| Import stub page | `kImportStubBase` | `0x48000000` (64 KiB) |
+| Driver image (VxD or relocated PE) | preferred first instance | `0x30000000` (linked base delta `0x2FFF0000` from `0x10000`); arbitrary `VirtualAlloc` otherwise/on collision |
+| Synth/object arena | preferred first instance | `0x40000000`–`0x44000000` (64 MiB reserved, lazily committed); arbitrary `VirtualAlloc` otherwise/on collision |
+| Import stub page | shared/deduplicated | arbitrary `VirtualAlloc` 64 KiB page |
+| Instance cap | none | bounded only by 32-bit VA allocation success (64 MiB arena reservation per instance) |
 
-Both LE and PE loaders relocate to `kImageBase`; interface IDs and immediates that were relocated by the driver must be accepted in both linked (`0x12B38`, `0x11F98`, `0x12B48`) and mapped (`mapped(...)`) forms in native shims. Fixed arena/image addresses keep heap/object pointers deterministic across runs and match the Unicorn output byte-for-byte. The image base is `0x30000000` (not `0x10000000`) because Windows MIDI enumeration can load `vstmididrv.dll` at `0x10000000`; high fixed bases that do not collide produce identical output. `native/bin/ecwsynth-worker.exe` is built by CMake and found by `native_engine.py`; on Linux/macOS it is invoked under `wine`/`wine64` and paths are converted with `winepath -w` or a `Z:` fallback.
+Both LE and PE loaders relocate to the instance's actual image base; interface IDs and immediates that were relocated by the driver must be accepted in both linked (`0x12B38`, `0x11F98`, `0x12B48`) and mapped (`instance->mapped(...)`) forms in native shims. Each `SynthImpl` stores its own `imageBase` / `mappedDelta` / arena / fake COM objects; global COM/import handlers dispatch through the active instance (`gActive`), and driver execution (`constructor/boot/sendMidi/renderBlock`) is serialized by `gEngineMutex`. Mapping addresses do not need to be hardcoded: relocating the image at the allocated base and using per-instance mapped deltas produces byte-identical audio across arbitrary image/arena addresses (verified with effects and with the canonical ranges pre-occupied). The first instance still prefers `0x30000000`/`0x40000000` for historical parity and determinism; `0x10000000` is avoided because Windows MIDI enumeration can load `vstmididrv.dll` there. `VirtualAlloc` mappings are owned by `std::unique_ptr` with a `VirtualFree` deleter (`VirtualMapping`). `native/bin/ecwsynth-worker.exe` is built by CMake and found by `native_engine.py`; on Linux/macOS it is invoked under `wine`/`wine64` and paths are converted with `winepath -w` or a `Z:` fallback.
 
 ## Emulator memory layout
 
@@ -424,7 +425,7 @@ Observed on the development machine:
 
 | Environment | Live MIDI input | Audio output | Notes |
 |---|---|---|---|
-| Windows native or Wine Python | `python-rtmidi` (WinMM API) | sounddevice/PortAudio | Bundled `.venv` uses `.venv\Scripts\python.exe`. `python-rtmidi` 1.5.8 has wheels through Python 3.12; newer Python builds from source (MSVC). |
+| Windows native or Wine Python | `python-rtmidi` (WinMM API) | sounddevice/PortAudio | Local `.venv` uses `.venv\Scripts\python.exe`. `python-rtmidi` 1.5.8 has wheels through Python 3.12; newer Python builds from source (MSVC). |
 | macOS | `python-rtmidi` (CoreMIDI API) | sounddevice/PortAudio | `python-rtmidi` is an unconditional dependency; pip/uv install CoreMIDI wheels for Python 3.10–3.12 or build from source. |
 | Native Linux | `python-rtmidi` (ALSA/JACK API) | sounddevice/PortAudio | Offline/test-note/WAV paths do not need a sound card. Debian may need `libportaudio2`, `libasound2-dev`, `libjack-jackd2-dev` when building from source; ALSA sequencer endpoints must expose MIDI ports. |
 | Offline only (`--wav`, `--midi-file`, `--test-note --no-audio`) | none required unless live capture is requested | may be disabled with `--no-audio` | Portable Python/Unicorn/numpy path on all platforms; works for both `--driver vxd` and `--driver wdm`. |
@@ -452,7 +453,7 @@ Native-vs-Unicorn parity check (must be byte-identical, including effects and 8 
 fc /b native.wav unicorn.wav
 ```
 
-WDM parity check: for the same ECW bank, MIDI input, and effect flags, `CreativeWdmSynth` should produce byte-identical blocks to `CreativeSynth` (verified on the bundled `CTAUD2K.SYS` for 20 blocks of note C4 with reverb/chorus/spatial enabled).
+WDM parity check: for the same ECW bank, MIDI input, and effect flags, `CreativeWdmSynth` should produce byte-identical blocks to `CreativeSynth` (verified on the source driver `CTAUD2K.SYS` for 20 blocks of note C4 with reverb/chorus/spatial enabled).
 
 ```powershell
 # 1. Quick offline render: must be 2ch/22050Hz, nonzero peak, note decays after hold
@@ -498,11 +499,11 @@ A successful live capture has nonzero PCM starting after the note-on and decayin
 - **Arbitrary SysEx**: live SysEx capture (RtMidi SysEx events) and offline SysEx are implemented, but neither driver synth engine has a SysEx dispatcher (`CTAUD9X` `FUN_4EF40` and `CTAUD2K` `FUN_00037e72` only handle short channel messages). General SysEx cannot be rendered without a host-side semantic implementation like `reset_gm()`; do not claim SysEx bytes are passed intact to the driver. If adding another host-side SysEx interpreter, validate `F0..F7` and implement semantics with supported short messages.
 - **Backend/device indexing**: `python-rtmidi` exposes one native API per platform (WinMM, CoreMIDI, ALSA/JACK), but port indices still depend on the OS MIDI stack. Use `--list-devices`; `--midi 0` means the first port in that list.
 - **Bank selection**: currently `IFB+0x108` maps `default.ecw` to `--ecw` in both drivers. Other name mappings can be added there after tracing how the driver requests bank names.
-- **New VxD/WDM versions**: hardcoded addresses and field offsets are specific to the bundled `CTAUD9X.VXD` and `CTAUD2K.SYS`. For other driver variants, re-run the Ghidra/Unicorn landmarks and update boot addresses; don't assume compatibility.
-- **Reusable C++ core / VST2**: `native/src/ecw_synth.h` is the integration point for the VST2 plugin and future formats; keep `Synth::Impl` free of the stdio worker protocol. `native/src/synth_core.cpp` assumes a 32-bit Windows host and fixed per-process mappings; the VST2 DLL is single-instance per process, so multi-instance hosting needs a worker/process architecture or per-instance mappings.
+- **New VxD/WDM versions**: hardcoded addresses and field offsets are specific to the source driver `CTAUD9X.VXD` and `CTAUD2K.SYS`. For other driver variants, re-run the Ghidra/Unicorn landmarks and update boot addresses; don't assume compatibility.
+- **Reusable C++ core / VST2**: `native/src/ecw_synth.h` is the integration point for the VST2 plugin and future formats; keep `Synth::Impl` free of the stdio worker protocol. `native/src/synth_core.cpp` assumes a 32-bit Windows host and supports multiple simultaneous `Synth` objects per process (no fixed cap; limited by `VirtualAlloc` / 32-bit address space) via per-instance relocated image/arena mappings and a global execution mutex. Keep `gActive` set through `ActiveGuard` around every driver entry that can call fake COM/VxD/import handlers; keep the first-instance canonical preferred bases (`0x30000000`/`0x40000000`) for single-instance parity, with arbitrary `VirtualAlloc` fallback/other instances.
 - **C++ CLI backend rules**: 32-bit Windows CLI/VST links `ecw_synth_core` directly (`ECW_DIRECT_NATIVE`); 64-bit/POSIX CLI uses the 32-bit worker process and must fail (not fall back to Unicorn) when the worker/Wine is unavailable. Keep C++ CLI WAV output byte-identical to Python native for test-note, MIDI-file, effects, and 8 MB bank cases.
 - **RtMidi import failures**: on Python versions without a `python-rtmidi` wheel, installation builds from source. A missing compiler/headers leaves `rtmidi` unimportable; `midiio.rtmidi_import_error()` and `--list-devices` report the actual error. Keep that diagnostic; don't hide import errors behind a generic "no backend" message.
 - **Stub failures**: add temporary logging in `on_stub` for `(typ, off, args, retaddr)` and `on_intr` for `(vxd, svc, args)`; remove temporary logs before committing. Native equivalents: log in `dispatchStub`/`dispatchIntr` in `native/src/synth_core.cpp`; keep COM stack cleanup exact (`retWith(...)`). Check stack cleanup first when control-flow goes bad.
-- **Do not change driver file contents or ECW bank data.** The POC reads the bundled `driver/` files read-only into emulated memory.
-- **Native engine parity**: after changing `synth_engine.py` or `native/src/`, keep `NativeCreativeSynth`/`NativeCreativeWdmSynth` byte-identical to the Unicorn classes for both VxD/WDM and dry/effects paths, and keep the C++ CLI/VST direct core byte-identical too. Fixed native bases (`0x30000000`/`0x40000000`/`0x48000000`) are intentional; do not switch to random `VirtualAlloc(NULL)` bases without re-checking determinism (observed WDM chorus output drift with random arena addresses). `0x10000000` is unsafe on Windows because `vstmididrv.dll` can occupy it after MIDI enumeration. PE relocation delta and relocated IID checks (`mapped(...)`) must stay in sync when changing image bases.
+- **Do not change driver file contents or ECW bank data.** The POC reads the source driver `driver/` files read-only into emulated memory.
+- **Native engine parity**: after changing `synth_engine.py` or `native/src/`, keep `NativeCreativeSynth`/`NativeCreativeWdmSynth` byte-identical to the Unicorn classes for both VxD/WDM and dry/effects paths, and keep the C++ CLI/VST direct core byte-identical too. The first instance prefers canonical bases (`0x30000000` image / `0x40000000` arena); additional instances and fallback use arbitrary `VirtualAlloc` bases with relocations applied at allocation time (verified byte-identical, including effects and pre-occupied canonical ranges). `0x10000000` is avoided because `vstmididrv.dll` can occupy it after MIDI enumeration. PE relocation delta and relocated IID checks (`mapped(...)`) must stay in sync when changing image bases.
 - **WinMM ctypes removal**: live MIDI now goes only through `python-rtmidi` on all platforms; do not reintroduce a WinMM backend or platform-specific dependency marker.

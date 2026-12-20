@@ -12,6 +12,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -21,17 +23,17 @@ namespace ecw {
 namespace {
 
 constexpr std::uint32_t kLinkedBase = 0x10000;
-constexpr std::uint32_t kImageBase = 0x30000000;
-constexpr std::uint32_t kArenaBase = 0x40000000;
-constexpr std::uint32_t kImportStubBase = 0x48000000;
+// Preferred addresses for the first instance only, preserving byte-identical
+// output with the historical single-instance/Python path. Every other instance
+// (and instance 0 on collision) uses arbitrary VirtualAlloc addresses with
+// relocations applied at allocation time.
+constexpr std::uint32_t kCanonicalImageBase = 0x30000000;
+constexpr std::uint32_t kCanonicalArenaBase = 0x40000000;
 constexpr std::uint32_t kBlockBytes = 1024;
 constexpr std::size_t kArenaBytes = 64u * 1024u * 1024u;
-constexpr std::uint32_t kMappedDelta = kImageBase - kLinkedBase;
 
-std::uint32_t mapped(std::uint32_t linkedAddress) noexcept
-{
-    return linkedAddress + kMappedDelta;
-}
+std::recursive_mutex gEngineMutex;
+int gSynthInstanceCount = 0;
 
 std::uint32_t readMem32(std::uint32_t addr) noexcept
 {
@@ -59,30 +61,46 @@ std::uint32_t codeAddr(Fn fn) noexcept
     return value;
 }
 
+struct VirtualFreeDeleter {
+    void operator()(std::uint8_t* pointer) const noexcept
+    {
+        if (pointer != nullptr)
+            VirtualFree(pointer, 0, MEM_RELEASE);
+    }
+};
+
+using VirtualMapping = std::unique_ptr<std::uint8_t, VirtualFreeDeleter>;
+
 class Arena {
 public:
-    Arena()
-    {
-        // Use fixed addresses (like the SYXG100 native workers) so mapped
-        // driver data and heap pointers are deterministic across processes.
-        base_ = static_cast<std::uint8_t*>(VirtualAlloc(
-            reinterpret_cast<void*>(static_cast<std::uintptr_t>(kArenaBase)),
-            kArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        if (base_ == nullptr)
-            throw std::runtime_error(
-                "cannot reserve native synth arena at fixed address");
-        baseAddr_ = static_cast<std::uint32_t>(
-            reinterpret_cast<std::uintptr_t>(base_));
-    }
-
-    ~Arena()
-    {
-        if (base_ != nullptr)
-            VirtualFree(base_, 0, MEM_RELEASE);
-    }
+    Arena() = default;
 
     Arena(const Arena&) = delete;
     Arena& operator=(const Arena&) = delete;
+
+    bool open(std::uint32_t preferredBase) noexcept
+    {
+        if (base_ != nullptr)
+            return true;
+        // Reserve the preferred address when requested; otherwise let the OS
+        // pick any free range. Pages are committed lazily by alloc().
+        if (preferredBase != 0) {
+            base_.reset(static_cast<std::uint8_t*>(VirtualAlloc(
+                reinterpret_cast<void*>(static_cast<std::uintptr_t>(preferredBase)),
+                kArenaBytes, MEM_RESERVE, PAGE_NOACCESS)));
+        }
+        if (base_ == nullptr) {
+            base_.reset(static_cast<std::uint8_t*>(VirtualAlloc(
+                nullptr, kArenaBytes, MEM_RESERVE, PAGE_NOACCESS)));
+        }
+        if (base_ == nullptr)
+            return false;
+        baseAddr_ = static_cast<std::uint32_t>(
+            reinterpret_cast<std::uintptr_t>(base_.get()));
+        used_ = 0;
+        committed_ = 0;
+        return true;
+    }
 
     std::uint32_t alloc(std::uint32_t size) noexcept
     {
@@ -92,9 +110,19 @@ public:
         const std::size_t start = (used_ + 15) & ~std::size_t { 15 };
         if (start > kArenaBytes || need > kArenaBytes - start)
             return 0;
-        void* memory = base_ + start;
+        const std::size_t end = start + need;
+        const std::size_t commitEnd = (end + 0xFFF) & ~std::size_t { 0xFFF };
+        if (commitEnd > committed_) {
+            void* committed = VirtualAlloc(base_.get() + committed_,
+                                           commitEnd - committed_, MEM_COMMIT,
+                                           PAGE_READWRITE);
+            if (committed == nullptr)
+                return 0;
+            committed_ = commitEnd;
+        }
+        void* memory = base_.get() + start;
         std::memset(memory, 0, need);
-        used_ = start + need;
+        used_ = end;
         return baseAddr_ + static_cast<std::uint32_t>(start);
     }
 
@@ -105,9 +133,10 @@ public:
     }
 
 private:
-    std::uint8_t* base_ = nullptr;
+    VirtualMapping base_;
     std::uint32_t baseAddr_ = 0;
     std::size_t used_ = 0;
+    std::size_t committed_ = 0;
 };
 
 enum class FakeKind {
@@ -134,7 +163,10 @@ std::uint32_t fnAddr(Fn fn) noexcept
 
 class SynthImpl;
 SynthImpl* gActive = nullptr;
-std::vector<std::string>* gImportNames = nullptr;
+std::vector<std::string> gImportNames;
+std::unordered_map<std::string, std::uint32_t> gImportStubIndex;
+VirtualMapping gImportStubPage;
+std::size_t gImportStubUsed = 0;
 
 extern "C" std::uint32_t __cdecl ecw_call_vxd_ctrl(std::uint32_t);
 extern "C" std::uint32_t __cdecl ecw_call_vxd_main(std::uint32_t,
@@ -318,9 +350,9 @@ extern "C" std::uint32_t __stdcall ecw_interlocked_exchange(std::uint32_t ptr,
 extern "C" __attribute__((noreturn)) void __cdecl ecw_import_trap(
     std::uint32_t index)
 {
-    if (gImportNames != nullptr && index < gImportNames->size())
+    if (index < gImportNames.size())
         std::fprintf(stderr, "ecwsynth-worker: unimplemented import %s\n",
-                     (*gImportNames)[index].c_str());
+                     gImportNames[index].c_str());
     else
         std::fprintf(stderr, "ecwsynth-worker: unimplemented import #%lu\n",
                      static_cast<unsigned long>(index));
@@ -374,12 +406,19 @@ public:
     std::uint32_t nextHandle = 0x1000;
     std::uint32_t nextFh = 0x5000;
     std::unordered_map<std::uint32_t, FileEntry> files;
-    std::vector<std::string> importNames;
 
-    std::uint8_t* mappedImage = nullptr;
-    std::uint8_t* importStubPage = nullptr;
-    std::size_t importStubUsed = 0;
+    bool instanceCounted = false;
+    bool preferCanonicalBase = false;
+    std::uint32_t imageBase = kCanonicalImageBase;
+    std::uint32_t mappedDelta = kCanonicalImageBase - kLinkedBase;
+    VirtualMapping mappedImage;
+    std::size_t mappedImageSize = 0;
     PVOID exceptionHandler = nullptr;
+
+    std::uint32_t mapped(std::uint32_t linkedAddress) const noexcept
+    {
+        return linkedAddress + mappedDelta;
+    }
 
     std::string readPath(std::uint32_t addr) const;
     std::uint32_t getPath(std::uint32_t buf, std::uint32_t namePtr,
@@ -396,7 +435,10 @@ public:
     void setupVtable(FakeObject* object, std::uint32_t* vtable);
     std::uint32_t makeCosIf(std::uint32_t iid);
 
-    void mapImage(const std::vector<std::uint8_t>& image);
+    VirtualMapping allocateImageMemory(std::size_t mappedSize,
+                                       std::uint32_t preferredBase) noexcept;
+    void installImageMapping(VirtualMapping memory, std::size_t mappedSize,
+                             const std::vector<std::uint8_t>& image) noexcept;
     std::uint32_t makeImportStub(const std::string& dll,
                                  const std::string& name);
     void patchPeImports(const std::vector<PeImport>& imports);
@@ -405,6 +447,26 @@ public:
     void cleanup() noexcept;
 
     static LONG CALLBACK vehEntry(PEXCEPTION_POINTERS details);
+};
+
+class ActiveGuard {
+public:
+    explicit ActiveGuard(SynthImpl* self) noexcept
+        : previous_(gActive)
+    {
+        gActive = self;
+    }
+
+    ~ActiveGuard()
+    {
+        gActive = previous_;
+    }
+
+    ActiveGuard(const ActiveGuard&) = delete;
+    ActiveGuard& operator=(const ActiveGuard&) = delete;
+
+private:
+    SynthImpl* previous_;
 };
 
 extern "C" std::uint32_t __stdcall ecw_ex_alloc_pool(std::uint32_t,
@@ -687,8 +749,8 @@ std::uint32_t __stdcall ifb_qi(std::uint32_t self, std::uint32_t iid,
     if (gActive == nullptr)
         return 0x80004005u;
     const std::uint32_t target =
-        (iid == 0x12B38u || iid == mapped(0x12B38u)
-         || iid == 0x11F98u || iid == mapped(0x11F98u))
+        (iid == 0x12B38u || iid == gActive->mapped(0x12B38u)
+         || iid == 0x11F98u || iid == gActive->mapped(0x11F98u))
             ? gActive->ifaceC
             : gActive->ifaceB;
     if (out != 0)
@@ -909,7 +971,9 @@ std::uint32_t __stdcall cosif_1c(std::uint32_t self, std::uint32_t,
     if (self != 0 && a3 != 0) {
         const auto* object = static_cast<const FakeObject*>(
             ptrFrom(self));
-        if (object->iid == 0x12B48u || object->iid == mapped(0x12B48u))
+        if (gActive != nullptr
+            && (object->iid == 0x12B48u
+                || object->iid == gActive->mapped(0x12B48u)))
             writeMem32(a3, 0x1111);
     }
     return 0;
@@ -919,63 +983,73 @@ std::uint32_t __stdcall cosif_2c(std::uint32_t, std::uint32_t) { return 0; }
 
 // ---- driver boot / execution ----
 
-void SynthImpl::mapImage(const std::vector<std::uint8_t>& image)
+VirtualMapping SynthImpl::allocateImageMemory(
+    std::size_t mappedSize, std::uint32_t preferredBase) noexcept
 {
-    const std::size_t mappedSize = (image.size() + 0xFFF) & ~std::size_t { 0xFFF };
-    void* memory = VirtualAlloc(reinterpret_cast<void*>(
-                                    static_cast<std::uintptr_t>(kImageBase)),
-                                mappedSize, MEM_RESERVE | MEM_COMMIT,
-                                PAGE_EXECUTE_READWRITE);
-    if (memory == nullptr
-        || reinterpret_cast<std::uintptr_t>(memory) != kImageBase) {
+    if (preferredBase != 0) {
+        void* memory = VirtualAlloc(
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(preferredBase)),
+            mappedSize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
         if (memory != nullptr)
-            VirtualFree(memory, 0, MEM_RELEASE);
-        throw std::runtime_error(
-            "cannot map driver image at fixed address 0x30000000");
+            return VirtualMapping(static_cast<std::uint8_t*>(memory));
     }
-    std::memcpy(memory, image.data(), image.size());
-    FlushInstructionCache(GetCurrentProcess(), memory, image.size());
-    mappedImage = static_cast<std::uint8_t*>(memory);
+    return VirtualMapping(static_cast<std::uint8_t*>(
+        VirtualAlloc(nullptr, mappedSize, MEM_RESERVE | MEM_COMMIT,
+                     PAGE_EXECUTE_READWRITE)));
+}
+
+void SynthImpl::installImageMapping(
+    VirtualMapping memory, std::size_t mappedSize,
+    const std::vector<std::uint8_t>& image) noexcept
+{
+    imageBase = static_cast<std::uint32_t>(
+        reinterpret_cast<std::uintptr_t>(memory.get()));
+    mappedDelta = imageBase - kLinkedBase;
+    std::memcpy(memory.get(), image.data(), image.size());
+    FlushInstructionCache(GetCurrentProcess(), memory.get(), image.size());
+    mappedImage = std::move(memory);
+    mappedImageSize = mappedSize;
 }
 
 std::uint32_t SynthImpl::makeImportStub(const std::string& dll,
                                         const std::string& name)
 {
-    if (importStubPage == nullptr) {
-        importStubPage = static_cast<std::uint8_t*>(VirtualAlloc(
-            reinterpret_cast<void*>(static_cast<std::uintptr_t>(kImportStubBase)),
-            0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
-        if (importStubPage == nullptr)
-            throw std::runtime_error("cannot allocate fixed import stub page");
+    const std::string fullName = dll + "!" + name;
+    if (const auto existing = gImportStubIndex.find(fullName);
+        existing != gImportStubIndex.end())
+        return existing->second;
+    if (!gImportStubPage) {
+        gImportStubPage.reset(static_cast<std::uint8_t*>(VirtualAlloc(
+            nullptr, 0x10000, MEM_RESERVE | MEM_COMMIT,
+            PAGE_EXECUTE_READWRITE)));
+        if (!gImportStubPage)
+            throw std::runtime_error("cannot allocate import stub page");
     }
     const std::uint32_t index =
-        static_cast<std::uint32_t>(importNames.size());
-    importNames.push_back(dll + "!" + name);
-    const std::size_t offset = (importStubUsed + 15) & ~std::size_t { 15 };
+        static_cast<std::uint32_t>(gImportNames.size());
+    gImportNames.push_back(fullName);
+    const std::size_t offset = (gImportStubUsed + 15) & ~std::size_t { 15 };
     if (offset > 0x10000 || 16 > 0x10000 - offset)
         throw std::runtime_error("import stub page exhausted");
-    importStubUsed = offset + 16;
-    std::uint8_t* stub = importStubPage + offset;
+    gImportStubUsed = offset + 16;
+    std::uint8_t* stub = gImportStubPage.get() + offset;
     const std::uint32_t stubAddr = static_cast<std::uint32_t>(
         reinterpret_cast<std::uintptr_t>(stub));
+    const std::uint32_t trapAddr = codeAddr(&ecw_import_trap);
     stub[0] = 0x68; // push imm32 idx
     std::memcpy(stub + 1, &index, 4);
-    stub[5] = 0xE8; // call rel32 ecw_import_trap
-    const std::int64_t relative =
-        static_cast<std::int64_t>(
-            reinterpret_cast<std::uintptr_t>(&ecw_import_trap))
-        - static_cast<std::int64_t>(stubAddr + 10);
-    if (relative < INT32_MIN || relative > INT32_MAX)
-        throw std::runtime_error("import stub out of range");
-    const auto rel32 = static_cast<std::int32_t>(relative);
-    std::memcpy(stub + 6, &rel32, 4);
-    stub[10] = 0xCC;
+    stub[5] = 0xB8; // mov eax, ecw_import_trap
+    std::memcpy(stub + 6, &trapAddr, 4);
+    stub[10] = 0xFF; // call eax
+    stub[11] = 0xD0;
+    stub[12] = 0xCC;
+    gImportStubIndex.emplace(fullName, stubAddr);
+    FlushInstructionCache(GetCurrentProcess(), stub, 16);
     return stubAddr;
 }
 
 void SynthImpl::patchPeImports(const std::vector<PeImport>& imports)
 {
-    gImportNames = &importNames;
     for (const auto& imp : imports) {
         std::uint32_t address = 0;
         if (imp.name == "ExAllocatePoolWithTag")
@@ -990,16 +1064,25 @@ void SynthImpl::patchPeImports(const std::vector<PeImport>& imports)
             address = fnAddr(&ecw_interlocked_exchange);
         else
             address = makeImportStub(imp.dll, imp.name);
-        writeMem32(kImageBase + imp.iatRva, address);
+        writeMem32(imageBase + imp.iatRva, address);
     }
-    if (importStubPage != nullptr)
-        FlushInstructionCache(GetCurrentProcess(), importStubPage, importStubUsed);
 }
 
 void SynthImpl::bootVxd()
 {
-    const auto image = loadLeImage(driverPath, kImageBase);
-    mapImage(image);
+    const auto probeImage = loadLeImage(driverPath, kLinkedBase);
+    const std::size_t mappedSize =
+        (probeImage.size() + 0xFFF) & ~std::size_t { 0xFFF };
+    auto memory = allocateImageMemory(
+        mappedSize, preferCanonicalBase ? kCanonicalImageBase : 0);
+    if (!memory)
+        throw std::runtime_error("cannot map driver image");
+    const auto image = loadLeImage(
+        driverPath, static_cast<std::uint32_t>(
+                        reinterpret_cast<std::uintptr_t>(memory.get())));
+    if (image.size() > mappedSize)
+        throw std::runtime_error("driver image grew while mapping");
+    installImageMapping(std::move(memory), mappedSize, image);
 
     ecw_call_vxd_ctrl(mapped(0x634EF));
     const auto mainObject = readMem32(mapped(0x3F88C));
@@ -1044,8 +1127,19 @@ void SynthImpl::bootVxd()
 
 void SynthImpl::bootWdm()
 {
-    const auto pe = loadPeImage(driverPath, kImageBase);
-    mapImage(pe.image);
+    const auto probePe = loadPeImage(driverPath, kLinkedBase);
+    const std::size_t mappedSize =
+        (probePe.image.size() + 0xFFF) & ~std::size_t { 0xFFF };
+    auto memory = allocateImageMemory(
+        mappedSize, preferCanonicalBase ? kCanonicalImageBase : 0);
+    if (!memory)
+        throw std::runtime_error("cannot map driver image");
+    const auto pe = loadPeImage(
+        driverPath, static_cast<std::uint32_t>(
+                        reinterpret_cast<std::uintptr_t>(memory.get())));
+    if (pe.image.size() > mappedSize)
+        throw std::runtime_error("driver image grew while mapping");
+    installImageMapping(std::move(memory), mappedSize, pe.image);
     patchPeImports(pe.imports);
 
     using FactoryFn = std::uint32_t(__stdcall*)(
@@ -1092,34 +1186,38 @@ SynthImpl::SynthImpl(DriverKind driverKind,
     , ecwPath(std::filesystem::absolute(ecwFile))
     , driverDir(driverPath.parent_path())
 {
-    if (gActive != nullptr)
-        throw std::runtime_error(
-            "only one native synth instance is supported per process");
+    std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
     if (!std::filesystem::exists(driverPath))
         throw std::runtime_error("driver not found: " + driverPath.string());
     if (!std::filesystem::exists(ecwPath))
         throw std::runtime_error("ECW bank not found: " + ecwPath.string());
 
-    crsBuf = arena.alloc(0x100);
-    inputBuf = arena.alloc(0x200);
-    outputBuf = arena.alloc(0x100);
-    fakeDdb = arena.alloc(0x100);
-    fakeDevinfo = arena.alloc(0x100);
-    cosObj = makeFake(FakeKind::cos);
-    ifaceA = makeFake(FakeKind::ifa);
-    ifaceB = makeFake(FakeKind::ifb);
-    ifaceC = makeFake(FakeKind::ifc);
-    engineObj = makeFake(FakeKind::eng);
-    streamObj = makeFake(FakeKind::str);
+    preferCanonicalBase = gSynthInstanceCount == 0;
+    ++gSynthInstanceCount;
+    instanceCounted = true;
 
-    gActive = this;
-    gImportNames = &importNames;
-    exceptionHandler = AddVectoredExceptionHandler(1, &SynthImpl::vehEntry);
-    if (exceptionHandler == nullptr) {
-        cleanup();
-        throw std::runtime_error("cannot install native exception handler");
-    }
     try {
+        if (!arena.open(preferCanonicalBase ? kCanonicalArenaBase : 0))
+            throw std::runtime_error(
+                "cannot reserve native synth arena");
+
+        crsBuf = arena.alloc(0x100);
+        inputBuf = arena.alloc(0x200);
+        outputBuf = arena.alloc(0x100);
+        fakeDdb = arena.alloc(0x100);
+        fakeDevinfo = arena.alloc(0x100);
+        cosObj = makeFake(FakeKind::cos);
+        ifaceA = makeFake(FakeKind::ifa);
+        ifaceB = makeFake(FakeKind::ifb);
+        ifaceC = makeFake(FakeKind::ifc);
+        engineObj = makeFake(FakeKind::eng);
+        streamObj = makeFake(FakeKind::str);
+
+        exceptionHandler = AddVectoredExceptionHandler(1, &SynthImpl::vehEntry);
+        if (exceptionHandler == nullptr)
+            throw std::runtime_error("cannot install native exception handler");
+
+        ActiveGuard active(this);
         if (kind == DriverKind::vxd)
             bootVxd();
         else
@@ -1132,6 +1230,7 @@ SynthImpl::SynthImpl(DriverKind driverKind,
 
 SynthImpl::~SynthImpl()
 {
+    std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
     cleanup();
 }
 
@@ -1143,22 +1242,20 @@ void SynthImpl::cleanup() noexcept
     }
     if (gActive == this)
         gActive = nullptr;
-    if (gImportNames == &importNames)
-        gImportNames = nullptr;
-    if (importStubPage != nullptr) {
-        VirtualFree(importStubPage, 0, MEM_RELEASE);
-        importStubPage = nullptr;
-        importStubUsed = 0;
-    }
-    if (mappedImage != nullptr) {
-        VirtualFree(mappedImage, 0, MEM_RELEASE);
-        mappedImage = nullptr;
+    mappedImage.reset();
+    mappedImageSize = 0;
+    if (instanceCounted) {
+        if (gSynthInstanceCount > 0)
+            --gSynthInstanceCount;
+        instanceCounted = false;
     }
     files.clear();
 }
 
 void SynthImpl::sendMidi(std::uint32_t dword)
 {
+    std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
+    ActiveGuard active(this);
     if (kind == DriverKind::vxd) {
         using SendFn = std::uint32_t(__stdcall*)(
             std::uint32_t, std::uint32_t, std::uint32_t);
@@ -1175,6 +1272,8 @@ void SynthImpl::renderBlock(std::int16_t* outFrames)
 {
     if (outFrames == nullptr || buffer == 0 || halfBytes != kBlockBytes)
         throw std::runtime_error("native synth output buffer not initialized");
+    std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
+    ActiveGuard active(this);
     if (kind == DriverKind::vxd) {
         using RenderFn = std::uint32_t(__stdcall*)(std::uint32_t);
         const auto render = reinterpret_cast<RenderFn>(mapped(0x30D90));
@@ -1191,6 +1290,7 @@ void SynthImpl::setEffectsFlags(std::uint32_t flags)
 {
     if (flagsPtr == 0)
         throw std::runtime_error("native renderer flags pointer not initialized");
+    std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
     writeMem32(flagsPtr, flags);
 }
 
@@ -1198,6 +1298,7 @@ std::uint32_t SynthImpl::effectsFlags() const
 {
     if (flagsPtr == 0)
         throw std::runtime_error("native renderer flags pointer not initialized");
+    std::lock_guard<std::recursive_mutex> lock(gEngineMutex);
     return readMem32(flagsPtr);
 }
 
@@ -1369,7 +1470,8 @@ LONG CALLBACK SynthImpl::vehEntry(PEXCEPTION_POINTERS details)
         "edx=%08lx esi=%08lx edi=%08lx ebp=%08lx bytes=%02x %02x %02x %02x\n",
         static_cast<unsigned long>(record->ExceptionCode),
         static_cast<unsigned long>(context->Eip),
-        static_cast<unsigned long>(eip >= kImageBase ? eip - kImageBase : eip),
+        static_cast<unsigned long>(
+            eip >= gActive->imageBase ? eip - gActive->imageBase : eip),
         static_cast<unsigned long>(context->Esp),
         static_cast<unsigned long>(context->Eax),
         static_cast<unsigned long>(context->Ebx),

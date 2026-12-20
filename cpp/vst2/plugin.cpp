@@ -299,6 +299,8 @@ private:
                 host_(&effect_, hostWantMidi, 0, 1, nullptr, 0.0f);
             return 1;
         case opClose:
+            // VST2 lifetime is host-driven: VSTPluginMain transfers ownership
+            // of the Plugin and the host deletes it via effClose.
             delete this;
             return 1;
         case opSetProgram:
@@ -724,7 +726,11 @@ VSTPluginMain(ecwvst::HostCallback host)
     if (!host)
         return nullptr;
     try {
-        return (new ecwvst::Plugin(host))->interface();
+        std::unique_ptr<ecwvst::Plugin> plugin =
+            std::make_unique<ecwvst::Plugin>(host);
+        ecwvst::AEffect* effect = plugin->interface();
+        plugin.release(); // Ownership transfers to the VST host; effClose deletes.
+        return effect;
     } catch (...) {
         return nullptr;
     }

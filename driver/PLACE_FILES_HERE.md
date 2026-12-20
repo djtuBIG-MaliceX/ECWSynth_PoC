@@ -6,7 +6,7 @@ Defaults will assume the following files are present:
 - CTAUD2K.SYS (sha256: `94d771dcceaac4edaacd5c0a98fa8767e69d32ca444610a3a1677cbfb7dd2179`) — WDM driver (`--driver wdm`)
 - DEFAULT.ECW (any ECW bank, usually the 2mb one by default)
 
-The WDM `CTAUD2K.SYS` bundled here comes from `DRIVERS/WDM/WIN2K_XP/CTAUD2K.SYS` in the Creative AudioPCI driver package (366,160 bytes, 2003-11-19).
+The source driver `CTAUD2K.SYS` placed here comes from `DRIVERS/WDM/WIN2K_XP/CTAUD2K.SYS` in the Creative AudioPCI driver package (366,160 bytes, 2003-11-19).
 
 Any ECW bank should work as long they are compatible with the original S/W Synth driver.
 
