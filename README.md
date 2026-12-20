@@ -395,26 +395,26 @@ $env:ECWSYNTH_NATIVE_WORKER = "C:\does\not\exist\ecwsynth-worker.exe"
 
 Linux notes:
 
-- Offline rendering, `--test-note`, and MIDI-file rendering use only Python/Unicorn/numpy (or the native worker) and work without a sound card.
-- On Linux/macOS, the native worker requires Wine (`wine` or `wine64`) and a worker binary built for 32-bit Windows. If Wine or the worker is unavailable, use `--engine unicorn` or let `auto` fall back to Unicorn. Cross-compile with `i686-w64-mingw32-g++`/`i686-w64-mingw32-gcc` and `-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc`.
+- Offline rendering (`--wav`, `--test-note`, and `--midi-file`) works without a sound card: the Python CLI uses Python/Unicorn/numpy or the native worker, while the C++ CLI uses the native worker under Wine.
+- On Linux/macOS, the 32-bit worker requires Wine (`wine` or `wine64`) and a worker binary built for 32-bit Windows. The Python CLI can use Unicorn instead (`--engine unicorn`, or `auto` fallback); the Linux/macOS C++ CLI uses the worker and has no Unicorn fallback, so it fails if Wine or the worker is unavailable. To cross-compile the worker, configure `native/` with `-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc`.
 - Verified in Debian 13 WSL with Wine 10 and a WSL-cross-compiled worker: VxD/WDM native output, effects, and the 8 MB ECW bank are byte-identical to the Windows native worker and Unicorn path.
-- The native core maps each instance's driver image and reserves a lazily committed 64 MiB arena at allocation time, relocating the image for the actual base; the first instance prefers canonical `0x30000000` / `0x40000000` bases for parity while additional instances use arbitrary `VirtualAlloc` addresses, and import stubs share one lazily allocated, deduplicated page. Driver execution is serialized by a global recursive mutex while per-instance state stays isolated, so the 32-bit VST2 DLL can host multiple simultaneous instances (limited only by 32-bit virtual address space/allocation success); the Python CLI and 64-bit/POSIX C++ CLI still use one 32-bit worker process per invocation.
-- Live MIDI uses RtMidi with ALSA by default. A JACK build can also be used when the installed `python-rtmidi` package exposes it; backend probing chooses an API with available ports.
+- Python CLI live MIDI uses RtMidi with ALSA by default; a JACK build can also be used when the installed `python-rtmidi` package exposes it, with backend probing choosing an API with available ports. The C++ CLI uses the ALSA sequencer directly.
 - If ALSA reports `open /dev/snd/seq failed`, the system has no ALSA sequencer endpoint. Enable/load ALSA sequencing, use JACK/virtual MIDI, or test with `--test-note`/`--midi-file` first.
-- If `sounddevice` reports `PortAudio library not found`, install PortAudio (`libportaudio2` on Debian/Ubuntu).
-- `python-rtmidi` has prebuilt wheels for Python 3.10–3.12; on newer Python versions (including 3.13/3.14) it is built from source. If that build fails, `--list-devices` shows the import error. Install `libasound2-dev` (and optionally `libjack-jackd2-dev`) plus a C++ toolchain on Linux, or use a Python version with a wheel.
-- On Windows, the same diagnostic appears if `python-rtmidi` has no wheel for your Python version and no C++ build tools are installed.
+- Python CLI: if `sounddevice` reports `PortAudio library not found`, install PortAudio (`libportaudio2` on Debian/Ubuntu).
+- Python CLI: `python-rtmidi` has prebuilt wheels for Python 3.10–3.12; on newer Python versions (including 3.13/3.14) it is built from source. If that build fails, `--list-devices` shows the import error. Install `libasound2-dev` (and optionally `libjack-jackd2-dev`) plus a C++ toolchain on Linux, or use a Python version with a wheel.
+- On Windows, the same `python-rtmidi` diagnostic appears if there is no wheel for your Python version and no C++ build tools are installed.
 
 Known limitations:
 
-- Live MIDI requires `python-rtmidi` and a working native MIDI endpoint (WinMM on Windows, CoreMIDI on macOS, ALSA sequencer/JACK on Linux).
-- General SysEx is not handled by either driver's synth engine (their MIDI dispatchers only accept short channel messages). GM System On/Off reset is translated to driver messages; other SysEx is reported as unhandled. RtMidi SysEx capture is implemented.
-- WAV captures are always native 22,050 Hz stereo, even when audio playback uses linear resampling.
-- Hardcoded `CTAUD9X.VXD` and `CTAUD2K.SYS` addresses/objects; not a generic VxD/WDM loader. Other driver variants are not supported (yet).
-- If the audio device rejects 22,050 Hz, output is linearly resampled rather than using a high-quality resampler.
-- The ECW bank path is wired to the source driver `driver/DEFAULT.ECW`; alternate bank loading is possible by passing `--ecw`, but bank-selection MIDI semantics are not exposed as CLI options.
-- The WDM driver path uses internal function addresses specific to the source driver `CTAUD2K.SYS`; a different WDM build requires re-mapping those landmarks.
-- The native core (worker, 32-bit Windows C++ CLI, and VST2 DLL) is currently 32-bit Windows PE only (Windows native or Wine). The 64-bit/POSIX C++ CLI and Python CLI use the worker process; a native macOS/Linux Mach-O/ELF port would require a separate execution/calling-convention backend for the x86 driver code.
+- **Live MIDI:** the Python CLI requires `python-rtmidi` and a working native MIDI endpoint (WinMM, CoreMIDI, or ALSA/JACK). The C++ CLI uses native platform MIDI APIs directly (WinMM on Windows, CoreMIDI on macOS, ALSA sequencer on Linux) and does not need `python-rtmidi`.
+- **SysEx:** neither driver synth engine has a general SysEx dispatcher; their MIDI handlers only accept short channel messages. Both host front-ends translate GM System On/Off reset SysEx into driver short messages; other SysEx is reported as unhandled rather than rendered.
+- **WAV captures:** always native 22,050 Hz stereo, even when live audio playback uses linear resampling for a different device rate.
+- **Driver compatibility:** hardcoded `CTAUD9X.VXD` and `CTAUD2K.SYS` addresses/objects; not a generic VxD/WDM loader, and other driver variants are not supported.
+- **Sample-rate conversion:** if the audio device rejects 22,050 Hz, output is linearly resampled rather than using a higher-quality resampler.
+- **Banks:** the selected driver loads whatever ECW bank path is configured (default `driver/DEFAULT.ECW`); alternate banks work through `--ecw`/config, but MIDI bank-selection semantics are not exposed.
+- **WDM internals:** the WDM path uses function addresses specific to the bundled `CTAUD2K.SYS`; a different WDM build requires re-mapping those landmarks.
+- **Native runtime:** the native core is 32-bit Windows PE code and runs natively only on Windows (or Wine on Linux/macOS). The 32-bit Windows C++ CLI and VST2 DLL link it directly; the 64-bit/POSIX C++ CLI and Python CLI use the 32-bit worker process. A native Linux/macOS Mach-O/ELF port would need a separate execution/calling-convention backend for the x86 driver code.
+- **VST2:** built for 32-bit Windows only, with no editor UI; the host must be a synth host (`isSynth`, 16 MIDI input channels, 2 float outputs).
 
 ## AI disclosure and acknowledgements
 
