@@ -164,6 +164,32 @@ The C++ CLI accepts the same main options as the Python CLI (`--driver`, `--vxd`
 
 Both the CLI and VST2 DLL resolve `driver/` assets (and `config.ini`) relative to the executable/DLL directory and its ancestors first, then the current working directory as a fallback. `config.ini` supplies defaults; CLI options override it (VST2 environment variables `ECWSYNTH_*` override it). Supported keys: `driver=vxd|wdm`, `engine=auto|native|unicorn` (`unicorn` is a no-op for all C++ builds; only the Python CLI uses Unicorn), `vxd=`, `wdm=`, `ecw=`, `midi_backend=`, `midi=`, `audio=`, `samplerate=`, `prebuffer_ms=`, `reverb=0..3`, `chorus=0..3`, `spatial=0..3`, and for the VST `gain=0..100` (percent). Relative paths in `config.ini` resolve from the config file's directory. `ECWSYNTH_CONFIG` can point at an explicit config file.
 
+Example `config.ini`:
+
+```ini
+# Driver and bank (relative paths resolve from this config file)
+driver=wdm
+engine=auto
+vxd=driver/CTAUD9X.VXD
+wdm=driver/CTAUD2K.SYS
+ecw=driver/DEFAULT.ECW
+
+# C++ CLI defaults
+midi_backend=auto
+midi=loopMIDI Port
+audio=0
+samplerate=22050
+prebuffer_ms=100
+
+# Effects (also used as VST2 initial/default values)
+reverb=2
+chorus=1
+spatial=0
+
+# VST2 gain percentage (0..100)
+gain=100
+```
+
 ### VST2 DLL (`ECWSynth.dll`)
 
 - 32-bit Windows VST 2.4 instrument (`VSTPluginMain` export, no editor UI).
@@ -196,6 +222,8 @@ The driver's software synth has real post-processing DSP after the voice mix: ch
 | `--reverb 0-3` | `0` off; `1` low, `2` medium, `3` high | Multi-tap comb/allpass reverb with feedback |
 | `--chorus 0-3` | `0` off; `1` low gain, `2` full gain, `3` same as `1` | LFO-modulated delayed stereo chorus |
 | `--spatial 0-3` | `0` off; `1`/`2` stereo modes; `3` bypass | Stereo/spatializer modes |
+
+**Summary:** reverb adds depth and a decaying tail, chorus adds modulated stereo thickness, and spatializer widens/positions the stereo image. When combined, the original driver bug limits playback to the first enabled effect in chorus → reverb → spatializer priority order.
 
 Examples:
 
@@ -405,6 +433,7 @@ Known limitations:
 - **SysEx:** neither driver synth engine has a general SysEx dispatcher; their MIDI handlers only accept short channel messages. Both host front-ends translate GM System On/Off reset SysEx into driver short messages; other SysEx is reported as unhandled rather than rendered.
 - **WAV captures:** always native 22,050 Hz stereo, even when live audio playback uses linear resampling for a different device rate.
 - **Driver compatibility:** hardcoded `CTAUD9X.VXD` and `CTAUD2K.SYS` addresses/objects; not a generic VxD/WDM loader, and other driver variants are not supported.
+- **Effect combinations:** the original VxD/WDM post-effects dispatcher has a stack-argument clobbering bug in its chorus and reverb routines. When multiple effects are enabled, only the first in priority order applies: chorus suppresses reverb and spatializer, and reverb suppresses spatializer. This reproduces the original Creative driver behavior rather than a host-side bug; see [issue #3](https://github.com/djtuBIG-MaliceX/ECWSynth_PoC/issues/3).
 - **Sample-rate conversion:** if the audio device rejects 22,050 Hz, output is linearly resampled rather than using a higher-quality resampler.
 - **Banks:** the selected driver loads whatever ECW bank path is configured (default `driver/DEFAULT.ECW`); alternate banks work through `--ecw`/config, but MIDI bank-selection semantics are not exposed.
 - **WDM internals:** the WDM path uses function addresses specific to the bundled `CTAUD2K.SYS`; a different WDM build requires re-mapping those landmarks.
