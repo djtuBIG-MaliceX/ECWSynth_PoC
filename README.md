@@ -10,7 +10,7 @@ Front-ends provided:
 
 - **Python CLI** (`synth_cli.py`) — Unicorn or native-worker backend, existing behavior unchanged.
 - **C++ CLI** (`ecwsynth`) — native C++ port with a direct-linked 32-bit Windows build (no worker) and worker-backed 64-bit/POSIX builds; supports live MIDI/audio and offline WAV/MIDI-file rendering.
-- **VST2 instrument** (`ECWSynth.dll`) — 32-bit Windows VST 2.4 DLL built directly against the native core.
+- **VST2 instrument** (`ECWSynth.dll`) — Windows VST 2.4 DLL for 32-bit and 64-bit hosts (both compile the decompiled CTAUD9X reconstruction directly; 64-bit uses the 32-bit worker process only when config explicitly selects mapped VxD or WDM).
 
 `CTAUDFX.DLL` is Creative's DirectX/DMO effects plug-in ("Creative SB FX Plug-in"), not the WDM wavetable synth. The WDM synth engine lives in `CTAUD2K.SYS`.
 
@@ -121,19 +121,20 @@ cmake --build build-win32 -j4
 Outputs:
 
 - `build-win32/bin/ecwsynth.exe` — 32-bit C++ CLI linked directly against the compiled VxD and native WDM core.
-- `build-win32/bin/ECWSynth.dll` — 32-bit Windows VST2 instrument (VST 2.4 ABI).
-- `native/bin/ecwsynth-worker.exe` — 32-bit worker used by Python and 64-bit/POSIX CLI builds.
+- `build-win32/bin/ECWSynth.dll` — 32-bit Windows VST2 instrument (VST 2.4 ABI), direct-linked to the native core.
+- `native/bin/ecwsynth-worker.exe` — 32-bit worker used by Python, 64-bit/POSIX CLI, and 64-bit VST2 only for explicitly mapped VxD/WDM drivers.
+- `build-win64/bin/ECWSynth.dll` — 64-bit Windows VST2 instrument (VST 2.4 ABI); decompiled VxD is compiled directly into the DLL.
 
-A 64-bit Windows CLI build compiles without the 32-bit core and runs the 32-bit worker (`ecwsynth-worker.exe`). It has **no Unicorn fallback**: if the worker cannot be found/started, the CLI fails to start. The VST2 DLL is only built for 32-bit Windows targets.
+A 64-bit Windows build compiles both the CLI and the 64-bit VST2 DLL without linking the 32-bit driver core. The 64-bit CLI uses the 32-bit worker (`ecwsynth-worker.exe`) for synthesis and has **no Unicorn fallback**. The 64-bit `ECWSynth.dll` compiles `native/src/vxd_compiled.cpp` directly, so the default `driver=decompiled` engine needs no worker process; it uses `ecwsynth-worker.exe` only when `config.ini`/`ECWSYNTH_DRIVER` explicitly selects `driver=wdm` or `driver=vxd` with an explicit VxD path (`vxd=`/`ECWSYNTH_VXD`). When needed, the DLL finds the worker relative to the DLL (for example `native/bin/ecwsynth-worker.exe` in an ancestor of `build-win64/bin`), beside the DLL, or via `ECWSYNTH_NATIVE_WORKER`.
 
 ```bash
-# 64-bit Windows worker-mode CLI (requires native/bin/ecwsynth-worker.exe)
+# 64-bit Windows worker-mode CLI + 64-bit VST2 DLL (worker needed by CLI; VST2 only for mapped VxD/WDM configs)
 cmake -S . -B build-win64 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++
 cmake --build build-win64 -j4
 ```
 
-Linux/macOS builds are supported for the CLI (the VST2 target is Windows-only). On POSIX the 32-bit worker runs under Wine (`wine`/`wine64`) and uses the same native core:
+Linux/macOS builds are supported for the CLI; VST2 is not available on Linux/macOS (the target is built for 32-bit and 64-bit Windows only). On POSIX the 32-bit worker runs under Wine (`wine`/`wine64`) and uses the same native core:
 
 ```bash
 # Debian/Ubuntu may need libasound2-dev for live ALSA audio/MIDI
@@ -195,15 +196,16 @@ gain=100
 
 ### VST2 DLL (`ECWSynth.dll`)
 
-- 32-bit Windows VST 2.4 instrument (`VSTPluginMain` export, no editor UI).
-- Uses the compiled CTAUD9X VxD synth natively in-process by default; setting `driver=vxd` with an explicit `vxd=`/`ECWSYNTH_VXD` path activates the mapped original VxD loader, and `--driver wdm` maps `CTAUD2K.SYS`; no worker or Unicorn dependency in the 32-bit DLL.
+- Windows VST 2.4 instrument (`VSTPluginMain` export, no editor UI), built for both 32-bit and 64-bit hosts.
+- 32-bit `ECWSynth.dll` uses the compiled CTAUD9X VxD synth natively in-process by default; setting `driver=vxd` with an explicit `vxd=`/`ECWSYNTH_VXD` path activates the mapped original VxD loader, and `--driver wdm` maps `CTAUD2K.SYS`; no worker or Unicorn dependency in the 32-bit DLL.
+- 64-bit `ECWSynth.dll` uses the same configuration semantics through the 32-bit `ecwsynth-worker.exe` process; locate it under `native/bin/` relative to the DLL or its ancestors, beside the DLL, or via `ECWSYNTH_NATIVE_WORKER`.
 - Default bank/driver lookup searches `driver/` relative to `ECWSynth.dll` and its ancestors first, then the current directory as a fallback (shared resolver with the CLI). Override with `config.ini` next to the DLL or:
   - `ECWSYNTH_DRIVER=decompiled|vxd|wdm` (default `decompiled`)
   - `ECWSYNTH_VXD`, `ECWSYNTH_WDM`, `ECWSYNTH_ECW`
   - `ECWSYNTH_CONFIG` (explicit config.ini path)
 - Parameters: `Reverb` (0..3), `Chorus` (0..3), `Spatial` (0..3), `Gain` (0..1 linear). Chunk save/restore stores these parameters. `config.ini` initializes these parameters (and `samplerate` as the initial host-rate fallback) for hosts without a UI; `engine=unicorn` is a no-op for C++ builds. MIDI input is accepted via `processEvents` (short channel messages and GM reset SysEx); the host must be a synth host (`isSynth`, 16 MIDI input channels, 2 float outputs).
 - The synthetic sample rate is resampled from 22,050 Hz to the host rate set via `effSetSampleRate`.
-- VST2 supports multiple simultaneous in-process synth instances (used by VST MIDI Driver and foo_midi, which create 2-3 copies of the same plugin) with no artificial instance cap; the only limit is the 32-bit process address space. Compiled VxD instances are fully independent C++ state machines with no process-wide driver image or mutable globals. The WDM path still maps its driver image per instance with a lazily committed 64 MiB arena and LE/PE relocations (canonical `0x30000000` image / `0x40000000` arena preferred for the first instance), serialized by a process-wide mutex. Output remains byte-identical to the single-instance and Unicorn reference paths.
+- VST2 supports multiple simultaneous synth instances (used by VST MIDI Driver and foo_midi, which create 2-3 copies of the same plugin) with no artificial instance cap; the 32-bit core process is limited by its 32-bit address space. Compiled VxD instances are fully independent C++ state machines with no process-wide driver image or mutable globals. The WDM path still maps its driver image per instance with a lazily committed 64 MiB arena and LE/PE relocations (canonical `0x30000000` image / `0x40000000` arena preferred for the first instance), serialized by a process-wide mutex. Output remains byte-identical to the single-instance and Unicorn reference paths.
 
 ## WAV logging during real-time runs
 
@@ -357,7 +359,7 @@ Press `Ctrl+C` to stop a realtime session.
 
 Both `CTAUD9X.VXD` and `CTAUD2K.SYS` contain the ECW bank loader and software synthesizer. The default native `decompiled` path runs a compile-time C++ reconstruction of the VxD synth (`native/src/vxd_compiled.cpp`), including its ECW loader, MIDI/channel/voice state, sample renderer, and effects DSP. The mapped native VxD path (explicit `--driver vxd --vxd PATH`/config), the `wdm` native path, and Python Unicorn mode boot the original driver, create its synth object through minimal OS/COM/file shims, let the driver load the ECW bank, forward MIDI, and render 22,050 Hz stereo 16-bit blocks to audio or WAV. The host translates GM-reset SysEx into driver short messages (the synth engines have no general SysEx dispatcher), passes RPN 0/0 through, and controls post-effects through the renderer flags exposed as `--reverb`/`--chorus`/`--spatial`.
 
-The Python CLI uses Unicorn or the 32-bit C++ worker; the C++ CLI and VST2 DLL use the same native C++ core directly on 32-bit Windows, or the worker on 64-bit/POSIX CLI builds. The compiled VxD engine keeps per-instance state in its own C++ arena and is byte-identical to the Unicorn VxD path across banks, MIDI messages, and effects. The WDM path maps and relocates `CTAUD2K.SYS` per instance with a lazily committed 64 MiB arena and serializes driver execution with a process-wide mutex.
+The Python CLI uses Unicorn or the 32-bit C++ worker; the 32-bit Windows C++ CLI/VST2 DLL and the 64-bit VST2 DLL use the compiled C++ VxD engine directly, while the 64-bit Windows CLI, POSIX CLI, and explicitly mapped 64-bit VST2 VxD/WDM configurations use the 32-bit worker process. The compiled VxD engine keeps per-instance state in its own C++ arena and is byte-identical to the Unicorn VxD path across banks, MIDI messages, and effects. The WDM path maps and relocates `CTAUD2K.SYS` per instance with a lazily committed 64 MiB arena and serializes driver execution with a process-wide mutex.
 
 ## Files
 
@@ -370,7 +372,7 @@ The Python CLI uses Unicorn or the 32-bit C++ worker; the C++ CLI and VST2 DLL u
 | `pe_image.py` | Minimal 32-bit PE image/import loader used for `CTAUD2K.SYS`. |
 | `native_engine.py` | Python client/worker launcher for the native C++ engine (`NativeCreativeSynth`, `NativeCreativeWdmSynth`). |
 | `native/CMakeLists.txt` | Build definition for the 32-bit native worker (MinGW-w64 i686). |
-| `native/src/ecw_synth.h` | Reusable C++ synth core API used by the worker, 32-bit C++ CLI, and VST2 plugin. |
+| `native/src/ecw_synth.h` | Reusable C++ synth core API used by the worker, 32-bit C++ CLI, and 32-bit VST2 plugin; 64-bit VST2 uses `CompiledVxdSynth` directly plus the worker for mapped drivers. |
 | `native/src/synth_core.cpp` | Native WDM boot/mapping and runtime shims, plus dispatch to the compiled VxD engine. |
 | `native/src/vxd_compiled.cpp` | Compile-time CTAUD9X.VXD reconstruction: ECW loader, state/channel/voice logic, MIDI dispatch, sample mixing, and effects. |
 | `native/src/vxd_compiled.h` | `CompiledVxdSynth` API (MIDI, render, effects flags) with no driver-image dependency. |
@@ -378,7 +380,7 @@ The Python CLI uses Unicorn or the 32-bit C++ worker; the C++ CLI and VST2 DLL u
 | `native/src/image_loader.cpp` | LE and PE image loaders, relocations/fixups, and import parsing. |
 | `native/src/worker_main.cpp` | Stdio request/response worker entry point. |
 | `native/src/x86_helpers.S` | i386 relocatable-import stubs and VxD int20 dispatch helpers. |
-| `CMakeLists.txt` | Root C++ build: `ecwsynth` CLI, 32-bit `ECWSynth.dll` VST2, and optional worker target. |
+| `CMakeLists.txt` | Root C++ build: `ecwsynth` CLI, Windows 32/64-bit `ECWSynth.dll` VST2, and optional worker target. |
 | `cpp/src/` | C++ CLI host, backend (direct/worker), option parser, WAV writer, SMF parser, audio/MIDI backends. |
 | `cpp/vst2/` | Minimal independent VST 2.4 ABI header and 32-bit Windows VST2 plugin wrapper. |
 | `driver/CTAUD9X.VXD` | Creative AudioPCI VxD used by Unicorn emulation/reference (not loaded by native compiled VxD). |
@@ -448,8 +450,8 @@ Known limitations:
 - **Sample-rate conversion:** if the audio device rejects 22,050 Hz, output is linearly resampled rather than using a higher-quality resampler.
 - **Banks:** the selected driver loads whatever ECW bank path is configured (default `driver/DEFAULT.ECW`); alternate banks work through `--ecw`/config, but MIDI bank-selection semantics are not exposed.
 - **WDM internals:** the WDM path uses function addresses specific to the bundled `CTAUD2K.SYS`; a different WDM build requires re-mapping those landmarks.
-- **Native runtime:** the native core and worker are built as 32-bit Windows code and run natively only on Windows (or Wine on Linux/macOS). The 32-bit Windows C++ CLI and VST2 DLL link it directly; the 64-bit/POSIX C++ CLI and Python CLI use the 32-bit worker process. The compiled VxD engine itself is portable C++ state/logic, but the WDM runtime path still needs an x86 execution/calling-convention backend on non-x86 platforms.
-- **VST2:** built for 32-bit Windows only, with no editor UI; the host must be a synth host (`isSynth`, 16 MIDI input channels, 2 float outputs).
+- **Native runtime:** the native core and worker are built as 32-bit Windows code and run natively only on Windows (or Wine on Linux/macOS). The 32-bit Windows C++ CLI and 32-bit VST2 DLL link it directly; the 64-bit VST2 DLL compiles the decompiled VxD reconstruction directly and uses the worker only for explicitly mapped VxD/WDM configurations; the 64-bit Windows CLI and Python/POSIX CLI use the 32-bit worker process. The WDM runtime path still needs an x86 execution/calling-convention backend on non-x86 platforms.
+- **VST2:** built for 32-bit and 64-bit Windows, with no editor UI; the host must be a synth host (`isSynth`, 16 MIDI input channels, 2 float outputs). VST2 is not built for Linux/macOS.
 
 ## AI disclosure and acknowledgements
 

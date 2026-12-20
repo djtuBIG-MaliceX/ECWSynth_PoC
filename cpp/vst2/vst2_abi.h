@@ -163,7 +163,7 @@ static_assert(sizeof(VstSysexEvent) == (sizeof(void*) == 8 ? 48 : 32),
               "VST SysEx event ABI mismatch");
 static_assert(sizeof(AEffect) == (sizeof(void*) == 8 ? 192 : 144),
               "VST effect ABI mismatch");
-static_assert(offsetof(AEffect, processReplacing) == (sizeof(void*) == 8 ? 112 : 80),
+static_assert(offsetof(AEffect, processReplacing) == (sizeof(void*) == 8 ? 120 : 80),
               "VST processReplacing ABI mismatch");
 
 } // namespace ecwvst

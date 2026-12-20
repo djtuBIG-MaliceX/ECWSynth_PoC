@@ -100,9 +100,12 @@ class WorkerProcess {
 public:
     WorkerProcess(DriverKind kind, EngineMode mode,
                   const std::filesystem::path& driverPath,
-                  const std::filesystem::path& ecwPath)
+                  const std::filesystem::path& ecwPath,
+                  const std::filesystem::path& workerPath = {})
     {
-        const auto worker = findNativeWorker();
+        const auto worker = !workerPath.empty()
+            ? std::optional<std::filesystem::path>(workerPath)
+            : findNativeWorker();
         if (!worker) {
             throw std::runtime_error(
                 "32-bit native engine worker (ecwsynth-worker.exe) not found; "
@@ -519,8 +522,10 @@ class WorkerSynth final : public SynthBackend {
 public:
     WorkerSynth(DriverKind kind, EngineMode mode,
                 const std::filesystem::path& driverPath,
-                const std::filesystem::path& ecwPath)
-        : process_(std::make_unique<WorkerProcess>(kind, mode, driverPath, ecwPath))
+                const std::filesystem::path& ecwPath,
+                const std::filesystem::path& workerPath = {})
+        : process_(std::make_unique<WorkerProcess>(
+              kind, mode, driverPath, ecwPath, workerPath))
     {
     }
 
@@ -564,12 +569,15 @@ private:
 
 std::unique_ptr<SynthBackend> createSynthBackend(
     DriverKind kind, EngineMode mode, const std::filesystem::path& driverPath,
-    const std::filesystem::path& ecwPath)
+    const std::filesystem::path& ecwPath,
+    const std::filesystem::path& workerPath)
 {
 #if defined(ECW_DIRECT_NATIVE)
+    (void)workerPath;
     return std::make_unique<DirectSynth>(kind, mode, driverPath, ecwPath);
 #else
-    return std::make_unique<WorkerSynth>(kind, mode, driverPath, ecwPath);
+    return std::make_unique<WorkerSynth>(
+        kind, mode, driverPath, ecwPath, workerPath);
 #endif
 }
 

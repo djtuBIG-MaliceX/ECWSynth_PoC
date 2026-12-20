@@ -1,8 +1,13 @@
 #include "vst2_abi.h"
 
 #include "config.h"
-#include "ecw_synth.h"
 #include "platform.h"
+#if defined(_WIN64)
+#include "synth_backend.h"
+#include "vxd_compiled.h"
+#else
+#include "ecw_synth.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -70,6 +75,25 @@ std::filesystem::path findDriverAsset(const char* fileName)
     return relative;
 }
 
+#if defined(_WIN64)
+std::filesystem::path findVstWorker()
+{
+    if (ecwcli::getEnvironment("ECWSYNTH_NATIVE_WORKER"))
+        return {};
+    const std::filesystem::path relativeCandidates[] = {
+        std::filesystem::path("native") / "bin" / "ecwsynth-worker.exe",
+        std::filesystem::path("native") / "build" / "ecwsynth-worker.exe",
+        std::filesystem::path("native") / "build" / "Release" / "ecwsynth-worker.exe",
+        std::filesystem::path("ecwsynth-worker.exe"),
+    };
+    for (const auto& relative : relativeCandidates) {
+        if (const auto found = ecwcli::findRelativeFile(relative, dllDirectory()))
+            return *found;
+    }
+    return {};
+}
+#endif
+
 void copyText(void* destination, const char* text, std::size_t capacity)
 {
     if (destination == nullptr || capacity == 0)
@@ -95,6 +119,86 @@ struct PendingEvent {
     bool isSysex = false;
     std::uint32_t sequence = 0;
 };
+
+#if defined(_WIN64)
+class VstSynth {
+public:
+    VstSynth(bool wdm, bool mappedVxd,
+             const std::filesystem::path& driverPath,
+             const std::filesystem::path& ecwPath)
+    {
+        if (wdm || mappedVxd) {
+            worker_ = ecwcli::createSynthBackend(
+                wdm ? ecwcli::DriverKind::wdm : ecwcli::DriverKind::vxd,
+                ecwcli::EngineMode::native, driverPath, ecwPath,
+                findVstWorker());
+        } else {
+            compiled_ = std::make_unique<ecw::CompiledVxdSynth>(ecwPath);
+        }
+    }
+
+    ~VstSynth()
+    {
+        if (worker_)
+            worker_->close();
+    }
+
+    void sendMidi(std::uint32_t dword)
+    {
+        if (worker_)
+            worker_->sendMidi(dword);
+        else
+            compiled_->sendMidi(dword);
+    }
+
+    void renderBlock(std::int16_t* outFrames)
+    {
+        if (worker_)
+            worker_->renderBlock(outFrames);
+        else
+            compiled_->renderBlock(outFrames);
+    }
+
+    void setEffectsFlags(std::uint32_t flags)
+    {
+        if (worker_)
+            worker_->setEffectsFlags(flags);
+        else
+            compiled_->setEffectsFlags(flags);
+    }
+
+    std::uint32_t effectsFlags() const
+    {
+        return worker_ ? worker_->effectsFlags() : compiled_->effectsFlags();
+    }
+
+private:
+    std::unique_ptr<ecw::CompiledVxdSynth> compiled_;
+    std::unique_ptr<ecwcli::SynthBackend> worker_;
+};
+#else
+class VstSynth {
+public:
+    VstSynth(bool wdm, bool mappedVxd,
+             const std::filesystem::path& driverPath,
+             const std::filesystem::path& ecwPath)
+        : synth_(std::make_unique<ecw::Synth>(
+              wdm ? ecw::DriverKind::wdm : ecw::DriverKind::vxd,
+              driverPath, ecwPath,
+              wdm || mappedVxd ? ecw::EngineMode::native
+                               : ecw::EngineMode::decompiled))
+    {
+    }
+
+    void sendMidi(std::uint32_t dword) { synth_->sendMidi(dword); }
+    void renderBlock(std::int16_t* outFrames) { synth_->renderBlock(outFrames); }
+    void setEffectsFlags(std::uint32_t flags) { synth_->setEffectsFlags(flags); }
+    std::uint32_t effectsFlags() const { return synth_->effectsFlags(); }
+
+private:
+    std::unique_ptr<ecw::Synth> synth_;
+};
+#endif
 
 } // namespace
 
@@ -168,11 +272,8 @@ public:
                    : findDriverAsset("CTAUD9X.VXD"));
         const auto ecwPath = resolveAsset(
             "ECWSYNTH_ECW", config.ecw, "DEFAULT.ECW");
-        synth_ = std::make_unique<ecw::Synth>(
-            wdm ? ecw::DriverKind::wdm : ecw::DriverKind::vxd,
-            driverPath, ecwPath,
-            wdm || mappedVxd ? ecw::EngineMode::native
-                             : ecw::EngineMode::decompiled);
+        synth_ = std::make_unique<VstSynth>(
+            wdm, mappedVxd, driverPath, ecwPath);
         applyEffectsLocked();
     }
 
@@ -700,7 +801,7 @@ private:
 
     AEffect effect_ {};
     HostCallback host_ = nullptr;
-    std::unique_ptr<ecw::Synth> synth_;
+    std::unique_ptr<VstSynth> synth_;
     std::mutex mutex_;
     std::vector<PendingEvent> pending_;
     std::uint32_t sequence_ = 0;

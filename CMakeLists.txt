@@ -14,8 +14,9 @@ if(WIN32)
 endif()
 
 # The Creative driver code is 32-bit x86 Windows code. A 32-bit Windows build
-# links it directly into the CLI and VST2; all other builds use the worker
-# process for the CLI (the VST2 DLL is only built for 32-bit Windows).
+# links it directly into the CLI and VST2; 64-bit Windows CLI/VST2 and POSIX
+# CLI builds use the worker process. VST2 is built for Windows (PE32/PE32+),
+# not Linux/macOS.
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     enable_language(ASM)
     add_library(ecw_synth_core STATIC
@@ -109,13 +110,25 @@ else()
     target_link_libraries(ecwsynth PRIVATE Threads::Threads)
 endif()
 
-if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+if(WIN32)
     add_library(ecwsynth-vst2 MODULE cpp/vst2/plugin.cpp
         cpp/src/config.cpp
         cpp/src/platform.cpp
     )
     target_include_directories(ecwsynth-vst2 PRIVATE cpp/vst2 cpp/src native/src)
-    target_link_libraries(ecwsynth-vst2 PRIVATE ecw_synth_core)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+        target_link_libraries(ecwsynth-vst2 PRIVATE ecw_synth_core)
+    else()
+        # 64-bit VST2 compiles the decompiled VxD reconstruction directly so
+        # the default decompiled engine needs no worker process. The worker
+        # backend is still included for explicit mapped VxD/WDM configs.
+        target_sources(ecwsynth-vst2 PRIVATE
+            cpp/src/synth_backend.cpp
+            native/src/vxd_compiled.cpp
+        )
+        set_source_files_properties(native/src/vxd_compiled.cpp PROPERTIES
+            COMPILE_OPTIONS "-msse2;-mfpmath=sse")
+    endif()
     target_compile_options(ecwsynth-vst2 PRIVATE ${ECW_NATIVE_OPTIONS})
     target_link_options(ecwsynth-vst2 PRIVATE
         -static-libgcc -static-libstdc++
@@ -129,6 +142,6 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
         LIBRARY_OUTPUT_DIRECTORY "${ECW_BIN_DIR}"
         RUNTIME_OUTPUT_DIRECTORY "${ECW_BIN_DIR}"
     )
-elseif(WIN32)
-    message(STATUS "VST2 DLL is only built for 32-bit Windows targets")
+else()
+    message(STATUS "VST2 DLL is only built for Windows targets")
 endif()

@@ -38,7 +38,8 @@ public:
 
 std::unique_ptr<SynthBackend> createSynthBackend(
     DriverKind kind, EngineMode mode, const std::filesystem::path& driverPath,
-    const std::filesystem::path& ecwPath);
+    const std::filesystem::path& ecwPath,
+    const std::filesystem::path& workerPath = {});
 
 bool directNativeBackendAvailable();
 
