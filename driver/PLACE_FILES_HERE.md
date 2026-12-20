@@ -3,7 +3,7 @@
 Defaults will assume the following files are present:
 
 - CTAUD9X.VXD (sha1: `f4d78b72688df22ccff4e58971ef37e35b1c6df7`) — Win9x VxD (default `--driver vxd`)
-- CTAUD2K.SYS (sha256: `94d771dcceaac4edaacd5c0a98fa8767e69d32ca444610a3a1677cbfb7dd2179`) — WDM driver (`--driver wdm`)
+- CTAUD2K.SYS (sha1: `e46306d3aed38525e86915a825937fc1f25ec3f2`) — WDM driver (`--driver wdm`)
 - DEFAULT.ECW (any ECW bank, usually the 2mb one by default)
 
 The source driver `CTAUD2K.SYS` placed here comes from `DRIVERS/WDM/WIN2K_XP/CTAUD2K.SYS` in the Creative AudioPCI driver package (366,160 bytes, 2003-11-19).
