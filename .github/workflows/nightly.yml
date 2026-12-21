@@ -1,0 +1,319 @@
+name: Nightly Build
+
+on:
+  push:
+    branches:
+      - master
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-x86:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: true
+          install: >-
+            mingw-w64-i686-gcc
+            mingw-w64-i686-cmake
+            mingw-w64-i686-ninja
+
+      - name: Build 32-bit Windows CLI, VST2, and native worker
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          g++ -dumpmachine
+          cmake -S . -B build-win32 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win32 --parallel
+          test -f build-win32/bin/ecwsynth.exe
+          test -f build-win32/bin/ECWSynth.dll
+          test -f native/bin/ecwsynth-worker.exe
+          ./build-win32/bin/ecwsynth.exe --help >/dev/null
+
+      - name: Upload native worker artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ecwsynth-worker
+          path: native/bin/ecwsynth-worker.exe
+          if-no-files-found: error
+          retention-days: 2
+
+      - name: Package 32-bit Windows archive
+        shell: pwsh
+        run: |
+          $stage = "stage/ECWSynth-windows-x86"
+          New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
+          Copy-Item build-win32/bin/ecwsynth.exe $stage
+          Copy-Item build-win32/bin/ECWSynth.dll $stage
+          Copy-Item native/bin/ecwsynth-worker.exe $stage
+          if (-not (Test-Path config.ini)) { throw "config.ini is missing from the repository" }
+          if (-not (Test-Path driver/PLACE_FILES_HERE.md)) { throw "driver/PLACE_FILES_HERE.md is missing from the repository" }
+          Copy-Item config.ini $stage
+          New-Item -ItemType Directory -Force -Path "$stage/driver" | Out-Null
+          Copy-Item driver/PLACE_FILES_HERE.md "$stage/driver/"
+          Compress-Archive -Path $stage -DestinationPath dist/ECWSynth-windows-x86.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ECWSynth-windows-x86
+          path: dist/ECWSynth-windows-x86.zip
+          if-no-files-found: error
+          retention-days: 2
+
+  windows-x64:
+    needs: windows-x86
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ecwsynth-worker
+          path: worker
+
+      - name: Build 64-bit Windows CLI and VST2
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          g++ -dumpmachine
+          cmake -S . -B build-win64 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win64 --parallel
+          test -f build-win64/bin/ecwsynth.exe
+          test -f build-win64/bin/ECWSynth.dll
+          ./build-win64/bin/ecwsynth.exe --help >/dev/null
+
+      - name: Package 64-bit Windows archive
+        shell: pwsh
+        run: |
+          $stage = "stage/ECWSynth-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
+          Copy-Item build-win64/bin/ecwsynth.exe $stage
+          Copy-Item build-win64/bin/ECWSynth.dll $stage
+          Copy-Item worker/ecwsynth-worker.exe $stage
+          if (-not (Test-Path config.ini)) { throw "config.ini is missing from the repository" }
+          if (-not (Test-Path driver/PLACE_FILES_HERE.md)) { throw "driver/PLACE_FILES_HERE.md is missing from the repository" }
+          Copy-Item config.ini $stage
+          New-Item -ItemType Directory -Force -Path "$stage/driver" | Out-Null
+          Copy-Item driver/PLACE_FILES_HERE.md "$stage/driver/"
+          Compress-Archive -Path $stage -DestinationPath dist/ECWSynth-windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ECWSynth-windows-x64
+          path: dist/ECWSynth-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 2
+
+  linux-x64:
+    needs: windows-x86
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ecwsynth-worker
+          path: worker
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ pkg-config libasound2-dev
+
+      - name: Build 64-bit Linux CLI
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-linux-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux-x64 --parallel
+          file build-linux-x64/bin/ecwsynth
+          ./build-linux-x64/bin/ecwsynth --help >/dev/null
+
+      - name: Package 64-bit Linux archive
+        run: |
+          set -euo pipefail
+          stage="stage/ECWSynth-linux-x64"
+          mkdir -p "$stage" dist
+          cp build-linux-x64/bin/ecwsynth "$stage/"
+          cp worker/ecwsynth-worker.exe "$stage/"
+          test -f config.ini
+          test -f driver/PLACE_FILES_HERE.md
+          cp config.ini "$stage/"
+          mkdir -p "$stage/driver"
+          cp driver/PLACE_FILES_HERE.md "$stage/driver/"
+          tar -C stage -czf dist/ECWSynth-linux-x64.tar.gz ECWSynth-linux-x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ECWSynth-linux-x64
+          path: dist/ECWSynth-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 2
+
+  linux-x86:
+    needs: windows-x86
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ecwsynth-worker
+          path: worker
+
+      - name: Install 32-bit build dependencies
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config g++ \
+            gcc-multilib g++-multilib libasound2-dev libasound2-dev:i386
+
+      - name: Build 32-bit Linux CLI
+        env:
+          PKG_CONFIG_LIBDIR: /usr/lib/i386-linux-gnu/pkgconfig:/usr/share/pkgconfig
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-linux-x86 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS=-m32 -DCMAKE_EXE_LINKER_FLAGS=-m32
+          cmake --build build-linux-x86 --parallel
+          file build-linux-x86/bin/ecwsynth
+          file build-linux-x86/bin/ecwsynth | grep -q "Intel 80386"
+          ./build-linux-x86/bin/ecwsynth --help >/dev/null
+
+      - name: Package 32-bit Linux archive
+        run: |
+          set -euo pipefail
+          stage="stage/ECWSynth-linux-x86"
+          mkdir -p "$stage" dist
+          cp build-linux-x86/bin/ecwsynth "$stage/"
+          cp worker/ecwsynth-worker.exe "$stage/"
+          test -f config.ini
+          test -f driver/PLACE_FILES_HERE.md
+          cp config.ini "$stage/"
+          mkdir -p "$stage/driver"
+          cp driver/PLACE_FILES_HERE.md "$stage/driver/"
+          tar -C stage -czf dist/ECWSynth-linux-x86.tar.gz ECWSynth-linux-x86
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ECWSynth-linux-x86
+          path: dist/ECWSynth-linux-x86.tar.gz
+          if-no-files-found: error
+          retention-days: 2
+
+  macos:
+    needs: windows-x86
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ecwsynth-worker
+          path: worker
+
+      - name: Build macOS CLI
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-macos -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-macos --parallel
+          file build-macos/bin/ecwsynth
+          ./build-macos/bin/ecwsynth --help >/dev/null
+
+      - name: Package macOS archive
+        run: |
+          set -euo pipefail
+          stage="stage/ECWSynth-macos"
+          mkdir -p "$stage" dist
+          cp build-macos/bin/ecwsynth "$stage/"
+          cp worker/ecwsynth-worker.exe "$stage/"
+          test -f config.ini
+          test -f driver/PLACE_FILES_HERE.md
+          cp config.ini "$stage/"
+          mkdir -p "$stage/driver"
+          cp driver/PLACE_FILES_HERE.md "$stage/driver/"
+          tar -C stage -czf dist/ECWSynth-macos.tar.gz ECWSynth-macos
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ECWSynth-macos
+          path: dist/ECWSynth-macos.tar.gz
+          if-no-files-found: error
+          retention-days: 2
+
+  release:
+    if: github.ref == 'refs/heads/master'
+    needs:
+      - windows-x86
+      - windows-x64
+      - linux-x64
+      - linux-x86
+      - macos
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ECWSynth-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -lh
+          sha256sum ECWSynth-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish or update Nightly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          Automated nightly build from commit [\`${GITHUB_SHA}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}) on \`${GITHUB_REF_NAME}\`.
+
+          Assets:
+          - \`ECWSynth-windows-x86.zip\` — 32-bit Windows CLI, 32-bit VST2 DLL, and native worker
+          - \`ECWSynth-windows-x64.zip\` — 64-bit Windows CLI, 64-bit VST2 DLL, and native worker
+          - \`ECWSynth-linux-x86.tar.gz\` — 32-bit Linux CLI and native worker
+          - \`ECWSynth-linux-x64.tar.gz\` — 64-bit Linux CLI and native worker
+          - \`ECWSynth-macos.tar.gz\` — macOS CLI and native worker
+          - \`SHA256SUMS\` — SHA-256 checksums
+
+          Every archive includes the sample default \`config.ini\` and \`driver/PLACE_FILES_HERE.md\` (place the ECW bank and optional Creative driver files there).
+          EOF
+          gh release delete nightly --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" >/dev/null 2>&1 || true
+          gh release create nightly dist/ECWSynth-* dist/SHA256SUMS \
+            --target "${GITHUB_SHA}" \
+            --title "Nightly" \
+            --prerelease \
+            --notes-file release-notes.md

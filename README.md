@@ -41,6 +41,19 @@ For the Python CLI, `--driver decompiled` is the default and selects the compile
   - Windows 11 x64
   - Debian 13 Linux with an ALSA sequencer/JACK MIDI source.
 
+## Nightly builds
+
+A GitHub Actions workflow (`.github/workflows/nightly.yml`) builds on every push to `master`, daily at 03:17 UTC, and on manual dispatch. On `master` it replaces the [`Nightly`](https://github.com/djtuBIG-MaliceX/ECWSynth_PoC/releases/tag/nightly) pre-release with fresh assets:
+
+- `ECWSynth-windows-x86.zip` — 32-bit Windows CLI, 32-bit VST2 DLL, and native worker
+- `ECWSynth-windows-x64.zip` — 64-bit Windows CLI, 64-bit VST2 DLL, and native worker
+- `ECWSynth-linux-x86.tar.gz` — 32-bit Linux CLI and native worker
+- `ECWSynth-linux-x64.tar.gz` — 64-bit Linux CLI and native worker
+- `ECWSynth-macos.tar.gz` — macOS CLI and native worker
+- `SHA256SUMS` — SHA-256 checksums
+
+Every archive includes the sample default `config.ini` and `driver/PLACE_FILES_HERE.md`; place the ECW bank and optional Creative driver files under `driver/`.
+
 ## Quick start
 
 ### Python CLI
@@ -392,6 +405,7 @@ The Python CLI uses Unicorn or the 32-bit C++ worker; the 32-bit Windows C++ CLI
 | `native/src/worker_main.cpp` | Stdio request/response worker entry point. |
 | `native/src/x86_helpers.S` | i386 relocatable-import stubs and VxD int20 dispatch helpers. |
 | `CMakeLists.txt` | Root C++ build: `ecwsynth` CLI, Windows 32/64-bit `ECWSynth.dll` VST2, and the 32-bit worker target on 32-bit Windows builds. |
+| `.github/workflows/nightly.yml` | GitHub Actions nightly build and `Nightly` pre-release publisher for Windows/Linux/macOS C++ binaries. |
 | `cpp/src/` | C++ CLI host, backend (direct/worker), option parser, WAV writer, SMF parser, audio/MIDI backends. |
 | `cpp/vst2/` | Minimal independent VST 2.4 ABI header and 32/64-bit Windows VST2 plugin wrapper. |
 | `driver/CTAUD9X.VXD` | Creative AudioPCI VxD used by Unicorn emulation/reference and the explicitly selected mapped native VxD loader (not loaded by the default compiled VxD engine). |

@@ -1,14 +1,15 @@
 # Place files in this directory
 
-Defaults will assume the following files are present:
+You mainly only need the ECW files: at least one sound bank (for example `DEFAULT.ECW`, the 2 MB bank) is required. The Creative driver binaries are optional and only needed if you want to use the mapped native VxD/WDM engines or the original drivers under Unicorn; the default `decompiled` engine needs no driver image.
 
-- CTAUD9X.VXD (sha1: `f4d78b72688df22ccff4e58971ef37e35b1c6df7`) — Win9x VxD (`--driver vxd`/Unicorn; explicit `--driver vxd --vxd PATH`/config `vxd=` activates the mapped native loader; default `--driver decompiled` does not need it)
-- CTAUD2K.SYS (sha1: `e46306d3aed38525e86915a825937fc1f25ec3f2`) — WDM driver (`--driver wdm`)
-- DEFAULT.ECW (any ECW bank, usually the 2mb one by default)
+Put the files here:
+
+- **ECW sound bank (required; at least one):** for example `DEFAULT.ECW` (the 2 MB bank). Any compatible ECW bank should work with the original S/W Synth driver.
+- **Driver binaries (optional):**
+  - `CTAUD9X.VXD` (sha1: `f4d78b72688df22ccff4e58971ef37e35b1c6df7`) — Win9x VxD (`--driver vxd`/Unicorn; explicit `--driver vxd --vxd PATH`/config `vxd=` activates the mapped native loader; default `--driver decompiled` does not need it)
+  - `CTAUD2K.SYS` (sha1: `e46306d3aed38525e86915a825937fc1f25ec3f2`) — WDM driver (`--driver wdm`)
 
 The source driver `CTAUD2K.SYS` placed here comes from `DRIVERS/WDM/WIN2K_XP/CTAUD2K.SYS` in the Creative AudioPCI driver package (366,160 bytes, 2003-11-19).
-
-Any ECW bank should work as long they are compatible with the original S/W Synth driver.
 
 The working VXD can be obtained from: https://vogonsdrivers.com/getfile.php?fileid=2168&menustate=0
 Unzip and mount the ISO. The file you want is located in:
