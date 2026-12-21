@@ -2,7 +2,9 @@
 
 #include "config.h"
 #include "platform.h"
-#if defined(_WIN64)
+#if defined(ECW_COMPILED_DIRECT)
+#include "vxd_compiled.h"
+#elif defined(_WIN64)
 #include "synth_backend.h"
 #include "vxd_compiled.h"
 #else
@@ -75,7 +77,7 @@ std::filesystem::path findDriverAsset(const char* fileName)
     return relative;
 }
 
-#if defined(_WIN64)
+#if defined(_WIN64) && !defined(ECW_COMPILED_DIRECT)
 std::filesystem::path findVstWorker()
 {
     if (ecwcli::getEnvironment("ECWSYNTH_NATIVE_WORKER"))
@@ -84,6 +86,7 @@ std::filesystem::path findVstWorker()
         std::filesystem::path("native") / "bin" / "ecwsynth-worker.exe",
         std::filesystem::path("native") / "build" / "ecwsynth-worker.exe",
         std::filesystem::path("native") / "build" / "Release" / "ecwsynth-worker.exe",
+        std::filesystem::path("driver") / "ecwsynth-worker.exe",
         std::filesystem::path("ecwsynth-worker.exe"),
     };
     for (const auto& relative : relativeCandidates) {
@@ -120,7 +123,37 @@ struct PendingEvent {
     std::uint32_t sequence = 0;
 };
 
-#if defined(_WIN64)
+#if defined(ECW_COMPILED_DIRECT)
+class VstSynth {
+public:
+    VstSynth(bool, bool,
+             const std::filesystem::path&,
+             const std::filesystem::path& ecwPath)
+        : compiled_(std::make_unique<ecw::CompiledVxdSynth>(ecwPath))
+    {
+    }
+
+    void sendMidi(std::uint32_t dword) { compiled_->sendMidi(dword); }
+
+    void renderBlock(std::int16_t* outFrames)
+    {
+        compiled_->renderBlock(outFrames);
+    }
+
+    void setEffectsFlags(std::uint32_t flags)
+    {
+        compiled_->setEffectsFlags(flags);
+    }
+
+    std::uint32_t effectsFlags() const
+    {
+        return compiled_->effectsFlags();
+    }
+
+private:
+    std::unique_ptr<ecw::CompiledVxdSynth> compiled_;
+};
+#elif defined(_WIN64)
 class VstSynth {
 public:
     VstSynth(bool wdm, bool mappedVxd,

@@ -13,3 +13,5 @@ bin/
 *.mp3
 *.zip
 
+
+!tests/DOSTEST.ECW

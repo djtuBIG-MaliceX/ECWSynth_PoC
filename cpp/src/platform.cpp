@@ -169,6 +169,7 @@ std::optional<std::filesystem::path> findNativeWorker()
         std::filesystem::path("native") / "bin" / name,
         std::filesystem::path("native") / "build" / name,
         std::filesystem::path("native") / "build" / "Release" / name,
+        std::filesystem::path("driver") / name,
         std::filesystem::path(name),
     };
     for (const auto& relative : relativeCandidates) {

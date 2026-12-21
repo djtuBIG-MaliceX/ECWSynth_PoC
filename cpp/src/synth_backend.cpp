@@ -10,6 +10,8 @@
 
 #if defined(ECW_DIRECT_NATIVE)
 #include "ecw_synth.h"
+#elif defined(ECW_COMPILED_DIRECT)
+#include "vxd_compiled.h"
 #elif defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -92,6 +94,53 @@ public:
 
 private:
     std::unique_ptr<ecw::Synth> synth_;
+};
+
+#elif defined(ECW_COMPILED_DIRECT)
+
+class CompiledDirectSynth final : public SynthBackend {
+public:
+    CompiledDirectSynth(DriverKind kind, EngineMode mode,
+                        const std::filesystem::path&,
+                        const std::filesystem::path& ecwPath)
+        : synth_(ecwPath)
+    {
+        if (kind != DriverKind::vxd || mode == EngineMode::native) {
+            throw std::runtime_error(
+                "this build only supports the compiled CTAUD9X engine; "
+                "original CTAUD9X.VXD/CTAUD2K.SYS driver files are unavailable "
+                "on this architecture");
+        }
+    }
+
+    void sendMidi(std::uint32_t dword) override { synth_.sendMidi(dword); }
+
+    void renderBlock(std::int16_t* outFrames) override
+    {
+        synth_.renderBlock(outFrames);
+    }
+
+    void setEffectsFlags(std::uint32_t flags) override
+    {
+        synth_.setEffectsFlags(flags);
+    }
+
+    std::uint32_t effectsFlags() override
+    {
+        return synth_.effectsFlags();
+    }
+
+    std::string engineDescription() const override
+    {
+        return "native compiled";
+    }
+
+    void close() override
+    {
+    }
+
+private:
+    ecw::CompiledVxdSynth synth_;
 };
 
 #else
@@ -575,6 +624,10 @@ std::unique_ptr<SynthBackend> createSynthBackend(
 #if defined(ECW_DIRECT_NATIVE)
     (void)workerPath;
     return std::make_unique<DirectSynth>(kind, mode, driverPath, ecwPath);
+#elif defined(ECW_COMPILED_DIRECT)
+    (void)driverPath;
+    (void)workerPath;
+    return std::make_unique<CompiledDirectSynth>(kind, mode, driverPath, ecwPath);
 #else
     return std::make_unique<WorkerSynth>(
         kind, mode, driverPath, ecwPath, workerPath);
@@ -583,7 +636,7 @@ std::unique_ptr<SynthBackend> createSynthBackend(
 
 bool directNativeBackendAvailable()
 {
-#if defined(ECW_DIRECT_NATIVE)
+#if defined(ECW_DIRECT_NATIVE) || defined(ECW_COMPILED_DIRECT)
     return true;
 #else
     return false;

@@ -29,6 +29,7 @@ def find_native_worker() -> Path | None:
         root / "native" / "bin" / "ecwsynth-worker.exe",
         root / "native" / "build" / "ecwsynth-worker.exe",
         root / "native" / "build" / "Release" / "ecwsynth-worker.exe",
+        root / "driver" / "ecwsynth-worker.exe",
     )
     for candidate in candidates:
         if candidate.is_file():

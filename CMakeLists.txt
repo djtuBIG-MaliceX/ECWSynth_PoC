@@ -6,7 +6,24 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-set(ECW_NATIVE_OPTIONS -O2 -mstackrealign -fno-omit-frame-pointer)
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" ECW_SYSTEM_PROCESSOR_LOWER)
+set(ECW_IS_X86 OFF)
+if(ECW_SYSTEM_PROCESSOR_LOWER MATCHES "^(i[3-6]86|x86|x86_64|amd64)$")
+    set(ECW_IS_X86 ON)
+endif()
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+    set(ECW_IS_X86 ON)
+endif()
+set(ECW_COMPILED_DIRECT OFF)
+if(ECW_SYSTEM_PROCESSOR_LOWER MATCHES "^(arm|arm64|aarch64|armv)")
+    set(ECW_COMPILED_DIRECT ON)
+elseif(APPLE OR (NOT WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4))
+    set(ECW_COMPILED_DIRECT ON)
+endif()
+set(ECW_NATIVE_OPTIONS -O2 -fno-omit-frame-pointer)
+if(ECW_IS_X86)
+    list(APPEND ECW_NATIVE_OPTIONS -mstackrealign)
+endif()
 set(ECW_BIN_DIR "${CMAKE_BINARY_DIR}/bin")
 
 if(WIN32)
@@ -14,9 +31,10 @@ if(WIN32)
 endif()
 
 # The Creative driver code is 32-bit x86 Windows code. A 32-bit Windows build
-# links it directly into the CLI and VST2; 64-bit Windows CLI/VST2 and POSIX
-# CLI builds use the worker process. VST2 is built for Windows (PE32/PE32+),
-# not Linux/macOS.
+# links it directly into the CLI and VST2; 64-bit x86 Windows/Linux CLI builds
+# use the worker process. ARM targets (and macOS) cannot execute the original
+# 32-bit x86 driver images/worker and use the compiled CTAUD9X reconstruction
+# directly. VST2 is built for Windows (PE32/PE32+), not Linux/macOS.
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     enable_language(ASM)
     add_library(ecw_synth_core STATIC
@@ -28,8 +46,10 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     target_include_directories(ecw_synth_core PUBLIC native/src)
     # The original VxD renderer runs the x87 unit in 24-bit (single) precision;
     # SSE matches that per-operation rounding and avoids 80-bit x87 drift.
-    set_source_files_properties(native/src/vxd_compiled.cpp PROPERTIES
-        COMPILE_OPTIONS "-msse2;-mfpmath=sse")
+    if(ECW_IS_X86)
+        set_source_files_properties(native/src/vxd_compiled.cpp PROPERTIES
+            COMPILE_OPTIONS "-msse2;-mfpmath=sse")
+    endif()
     target_compile_options(ecw_synth_core PRIVATE ${ECW_NATIVE_OPTIONS})
 
     add_executable(ecwsynth-worker native/src/worker_main.cpp)
@@ -44,6 +64,13 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
         OUTPUT_NAME "ecwsynth-worker"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/native/bin"
     )
+endif()
+
+add_library(ecw_compiled_core STATIC native/src/vxd_compiled.cpp)
+target_include_directories(ecw_compiled_core PUBLIC native/src)
+target_compile_options(ecw_compiled_core PRIVATE -O2 -fno-omit-frame-pointer)
+if(ECW_IS_X86)
+    target_compile_options(ecw_compiled_core PRIVATE -msse2 -mfpmath=sse)
 endif()
 
 set(ECW_CLI_SOURCES
@@ -90,6 +117,26 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
         -Wl,--stack,4194304
         -Wl,--disable-dynamicbase,--image-base=0x400000
     )
+elseif(ECW_COMPILED_DIRECT)
+    message(STATUS "Compiled-native CLI build: uses the compiled CTAUD9X engine directly")
+    target_compile_definitions(ecwsynth PRIVATE ECW_COMPILED_DIRECT=1)
+    target_link_libraries(ecwsynth PRIVATE ecw_compiled_core)
+    if(WIN32)
+        target_link_libraries(ecwsynth PRIVATE winmm)
+        target_link_options(ecwsynth PRIVATE -static-libgcc -static-libstdc++)
+    elseif(APPLE)
+        target_link_libraries(ecwsynth PRIVATE
+            "-framework AudioToolbox"
+            "-framework CoreAudio"
+            "-framework CoreFoundation"
+            "-framework CoreMIDI"
+        )
+    elseif(ALSA_FOUND)
+        target_include_directories(ecwsynth PRIVATE ${ALSA_INCLUDE_DIRS})
+        target_link_libraries(ecwsynth PRIVATE ${ALSA_LIBRARIES})
+    endif()
+    find_package(Threads REQUIRED)
+    target_link_libraries(ecwsynth PRIVATE Threads::Threads)
 else()
     message(STATUS "64-bit/POSIX CLI build: uses the 32-bit native worker process")
     if(WIN32)
@@ -118,9 +165,12 @@ if(WIN32)
     target_include_directories(ecwsynth-vst2 PRIVATE cpp/vst2 cpp/src native/src)
     if(CMAKE_SIZEOF_VOID_P EQUAL 4)
         target_link_libraries(ecwsynth-vst2 PRIVATE ecw_synth_core)
+    elseif(ECW_COMPILED_DIRECT)
+        target_compile_definitions(ecwsynth-vst2 PRIVATE ECW_COMPILED_DIRECT=1)
+        target_link_libraries(ecwsynth-vst2 PRIVATE ecw_compiled_core)
     else()
-        # 64-bit VST2 compiles the decompiled VxD reconstruction directly so
-        # the default decompiled engine needs no worker process. The worker
+        # 64-bit x86 VST2 compiles the decompiled VxD reconstruction directly
+        # so the default decompiled engine needs no worker process. The worker
         # backend is still included for explicit mapped VxD/WDM configs.
         target_sources(ecwsynth-vst2 PRIVATE
             cpp/src/synth_backend.cpp
@@ -130,11 +180,18 @@ if(WIN32)
             COMPILE_OPTIONS "-msse2;-mfpmath=sse")
     endif()
     target_compile_options(ecwsynth-vst2 PRIVATE ${ECW_NATIVE_OPTIONS})
-    target_link_options(ecwsynth-vst2 PRIVATE
-        -static-libgcc -static-libstdc++
-        -Wl,--push-state,-Bstatic,--whole-archive,-lwinpthread,--no-whole-archive,--pop-state
-        -Wl,--stack,4194304
-    )
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_link_options(ecwsynth-vst2 PRIVATE
+            -static-libgcc -static-libstdc++
+            -Wl,--push-state,-Bstatic,--whole-archive,-lwinpthread,--no-whole-archive,--pop-state
+            -Wl,--stack,4194304
+        )
+    else()
+        target_link_options(ecwsynth-vst2 PRIVATE
+            -static-libgcc -static-libstdc++
+            -Wl,--stack,4194304
+        )
+    endif()
     set_target_properties(ecwsynth-vst2 PROPERTIES
         PREFIX ""
         OUTPUT_NAME "ECWSynth"
@@ -144,4 +201,29 @@ if(WIN32)
     )
 else()
     message(STATUS "VST2 DLL is only built for Windows targets")
+endif()
+
+option(ECWSYNTH_BUILD_TESTS "Build Catch2 unit tests" OFF)
+if(ECWSYNTH_BUILD_TESTS)
+    enable_testing()
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/extern/Catch2/CMakeLists.txt")
+        message(FATAL_ERROR
+            "Catch2 submodule is missing; run: git submodule update --init --recursive")
+    endif()
+    set(CATCH_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
+    set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
+    add_subdirectory(extern/Catch2 EXCLUDE_FROM_ALL)
+    add_executable(ecwsynth_tests tests/synth_tests.cpp)
+    target_include_directories(ecwsynth_tests PRIVATE native/src)
+    target_link_libraries(ecwsynth_tests PRIVATE ecw_compiled_core Catch2::Catch2WithMain)
+    target_compile_definitions(ecwsynth_tests PRIVATE
+        ECWSYNTH_TEST_BANK="${CMAKE_CURRENT_SOURCE_DIR}/tests/DOSTEST.ECW"
+    )
+    find_package(Threads REQUIRED)
+    target_link_libraries(ecwsynth_tests PRIVATE Threads::Threads)
+    set_target_properties(ecwsynth_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${ECW_BIN_DIR}"
+    )
+    add_test(NAME ecwsynth_tests COMMAND ecwsynth_tests)
 endif()

@@ -2385,9 +2385,18 @@ inline i32 f2iRound(float v) noexcept
 {
     // The driver's x87 fistp uses the default round-to-nearest-even mode.
     // cvtss2si has the same rounding mode; avoid C++ float->int truncation.
+#if defined(__i386__) || defined(__x86_64__)
     i32 result;
     __asm__ __volatile__("cvtss2si %1, %0" : "=r"(result) : "x"(v));
     return result;
+#else
+    const float rounded = std::nearbyintf(v);
+    if (!std::isfinite(rounded) || rounded >= 2147483648.0f
+        || rounded < -2147483648.0f) {
+        return static_cast<i32>(0x80000000u);
+    }
+    return static_cast<i32>(rounded);
+#endif
 }
 
 void Engine::fn_4fd40(u32 dest)
