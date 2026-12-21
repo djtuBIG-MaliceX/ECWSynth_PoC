@@ -576,5 +576,5 @@ jobs:
           gh release create nightly dist/ECWSynth-* dist/SHA256SUMS \
             --target "${GITHUB_SHA}" \
             --title "Nightly" \
-            --prerelease \
+            --latest \
             --notes-file release-notes.md

@@ -43,7 +43,7 @@ For the Python CLI, `--driver decompiled` is the default and selects the compile
 
 ## Nightly builds
 
-A GitHub Actions workflow (`.github/workflows/nightly.yml`) builds on pushes to `master` and on manual dispatch. On `master` it replaces the [`Nightly`](https://github.com/djtuBIG-MaliceX/ECWSynth_PoC/releases/tag/nightly) pre-release with fresh assets:
+A GitHub Actions workflow (`.github/workflows/nightly.yml`) builds on pushes to `master` and on manual dispatch. On `master` it replaces the [`Nightly`](https://github.com/djtuBIG-MaliceX/ECWSynth_PoC/releases/tag/nightly) latest release with fresh assets:
 
 - `ECWSynth-windows-x86.zip` — 32-bit Windows CLI and VST2 DLL (compiled engine; no worker)
 - `ECWSynth-windows-x64.zip` — 64-bit Windows CLI and VST2 DLL, plus the 32-bit worker at `driver/ecwsynth-worker.exe`
@@ -421,7 +421,7 @@ The Python CLI uses Unicorn or the 32-bit C++ worker; the 32-bit Windows C++ CLI
 | `native/src/worker_main.cpp` | Stdio request/response worker entry point. |
 | `native/src/x86_helpers.S` | i386 relocatable-import stubs and VxD int20 dispatch helpers. |
 | `CMakeLists.txt` | Root C++ build: `ecwsynth` CLI, Windows x86 32/64-bit and ARM64 `ECWSynth.dll` VST2, the 32-bit worker target on 32-bit Windows builds, and compiled-native CLI/VST paths for ARM, macOS, and 32-bit non-Windows builds. |
-| `.github/workflows/nightly.yml` | GitHub Actions nightly build and `Nightly` pre-release publisher for Windows x86/x64/ARM64, Linux x86/x64/ARM64/ARMHF, and macOS C++ binaries. |
+| `.github/workflows/nightly.yml` | GitHub Actions nightly build and `Nightly` latest-release publisher for Windows x86/x64/ARM64, Linux x86/x64/ARM64/ARMHF, and macOS C++ binaries. |
 | `cpp/src/` | C++ CLI host, backend (direct/worker), option parser, WAV writer, SMF parser, audio/MIDI backends. |
 | `cpp/vst2/` | Minimal independent VST 2.4 ABI header and 32/64-bit Windows VST2 plugin wrapper. |
 | `driver/CTAUD9X.VXD` | Creative AudioPCI VxD used by Unicorn emulation/reference and the explicitly selected mapped native VxD loader (not loaded by the default compiled VxD engine). |
