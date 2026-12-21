@@ -166,31 +166,34 @@ The C++ CLI accepts the same main options as the Python CLI (`--driver`, `--vxd`
 
 Both the CLI and VST2 DLL resolve `driver/` assets (and `config.ini`) relative to the executable/DLL directory and its ancestors first, then the current working directory as a fallback. `config.ini` supplies defaults; CLI options override it (VST2 environment variables `ECWSYNTH_*` override it). Supported keys: `driver=decompiled|vxd|wdm` (default `decompiled`), `engine=auto|native|unicorn` (`unicorn` is a no-op for all C++ builds; only the Python CLI uses Unicorn), `vxd=`, `wdm=`, `ecw=`, `midi_backend=`, `midi=`, `audio=`, `samplerate=`, `prebuffer_ms=`, `reverb=0..3`, `chorus=0..3`, `spatial=0..3`, and for the VST `gain=0..100` (percent). Setting `driver=vxd` together with an explicit `vxd=` path (or `ECWSYNTH_DRIVER=vxd` plus `ECWSYNTH_VXD`) activates the mapped native CTAUD9X.VXD loader; omitting the path keeps the compiled VxD reconstruction. Relative paths in `config.ini` resolve from the config file's directory. `ECWSYNTH_CONFIG` can point at an explicit config file.
 
-Example `config.ini`:
+Built-in CLI/VST effect defaults are `reverb=1`, `chorus=1`, and `spatial=0` when no `config.ini` is found. The default `config.ini` in the repository root ships with these values and basic defaults:
 
 ```ini
-# Driver and bank (relative paths resolve from this config file)
+# Default ECWSynth configuration.
+# CLI options override these values; ECWSYNTH_CONFIG can point at another file.
+# Relative paths resolve from this file's directory.
+
+# Driver and bank
 # driver=decompiled is the compiled CTAUD9X engine; set driver=vxd with an
 # explicit vxd= path to activate the mapped native CTAUD9X.VXD loader.
 driver=decompiled
 engine=auto
-vxd=driver/CTAUD9X.VXD
+# vxd=driver/CTAUD9X.VXD
 wdm=driver/CTAUD2K.SYS
 ecw=driver/DEFAULT.ECW
 
-# C++ CLI defaults
+# CLI defaults
 midi_backend=auto
-midi=loopMIDI Port
+midi=0
 audio=0
-samplerate=22050
 prebuffer_ms=100
 
-# Effects (also used as VST2 initial/default values)
-reverb=2
+# Software effects (also used as VST2 initial/default values)
+reverb=1
 chorus=1
 spatial=0
 
-# VST2 gain percentage (0..100)
+# VST2 output gain percentage (0..100)
 gain=100
 ```
 
@@ -205,6 +208,7 @@ gain=100
   - `ECWSYNTH_CONFIG` (explicit config.ini path)
 - Parameters: `Reverb` (0..3), `Chorus` (0..3), `Spatial` (0..3), `Gain` (0..1 linear). Chunk save/restore stores these parameters. `config.ini` initializes these parameters (and `samplerate` as the initial host-rate fallback) for hosts without a UI; `engine=unicorn` is a no-op for C++ builds. MIDI input is accepted via `processEvents` (short channel messages and GM reset SysEx); the host must be a synth host (`isSynth`, 16 MIDI input channels, 2 float outputs).
 - The synthetic sample rate is resampled from 22,050 Hz to the host rate set via `effSetSampleRate`.
+- Defaults when not overridden by `config.ini` or a saved chunk: Reverb=1, Chorus=1, Spatial=0, Gain=100%.
 - VST2 supports multiple simultaneous synth instances (used by VST MIDI Driver and foo_midi, which create 2-3 copies of the same plugin) with no artificial instance cap; the 32-bit core process is limited by its 32-bit address space. Compiled VxD instances are fully independent C++ state machines with no process-wide driver image or mutable globals. The WDM path still maps its driver image per instance with a lazily committed 64 MiB arena and LE/PE relocations (canonical `0x30000000` image / `0x40000000` arena preferred for the first instance), serialized by a process-wide mutex. Dry and single-effect output remains byte-identical to the single-instance and Unicorn reference paths; combined effects follow the compiled issue #3 fix.
 
 ## WAV logging during real-time runs
@@ -221,6 +225,8 @@ Recorded WAVs are always the synth's native stereo 16-bit 22,050 Hz output, even
 ## Software post-effects
 
 The driver's software synth has real post-processing DSP after the voice mix: chorus, reverb, and two stereo/spatializer modes. These are not loaded from the ECW bank and the driver does not respond to MIDI CC91/CC93 directly, so the CLI exposes the driver's renderer flags:
+
+Default effect values are `--reverb 1 --chorus 1` with spatializer off; pass `--reverb 0 --chorus 0` to disable them for dry output.
 
 | Option | Values | Effect |
 |---|---|---|
@@ -240,7 +246,7 @@ python synth_cli.py --run --reverb 2 --chorus 1
 python synth_cli.py --wav song.wav --midi-file song.mid --reverb 3 --chorus 2
 ```
 
-With effects off, the driver output is dry and left/right are identical. Reverb adds a decaying tail after note-off; chorus/spatializer make left and right differ.
+With effects off (`--reverb 0 --chorus 0`), the driver output is dry and left/right are identical. By default `reverb=1` and `chorus=1` are enabled; reverb adds a decaying tail after note-off and chorus/spatializer make left and right differ.
 
 ## MIDI pitch-bend range (RPN 0/0)
 
@@ -351,8 +357,8 @@ Press `Ctrl+C` to stop a realtime session.
 | `--velocity V` | Test note velocity (default `100`). |
 | `--hold SECONDS` | Test note hold duration before note-off (default `0.8`). |
 | `--seconds SECONDS` | Run duration. `0` means run until `Ctrl+C`; `--test-note` defaults to 2 seconds; MIDI-file mode defaults to file length plus `--tail`. |
-| `--reverb 0-3` | Software reverb level: `0` off, `1..3` increasing wet level (default `0`). |
-| `--chorus 0-3` | Software chorus level: `0` off, `1` low, `2` full, `3` same as `1` (default `0`). |
+| `--reverb 0-3` | Software reverb level: `0` off, `1..3` increasing wet level (default `1`). |
+| `--chorus 0-3` | Software chorus level: `0` off, `1` low, `2` full, `3` same as `1` (default `1`). |
 | `--spatial 0-3` | Stereo/spatializer mode: `0` off, `1`/`2` modes, `3` bypass (default `0`). |
 
 ## How it works
@@ -366,6 +372,7 @@ The Python CLI uses Unicorn or the 32-bit C++ worker; the 32-bit Windows C++ CLI
 | File | Purpose |
 |---|---|
 | `synth_cli.py` | Command-line interface, realtime audio, WAV capture/toggle, MIDI-file offline rendering, device/backend selection, resampling. |
+| `config.ini` | Default shared config (repository root): engine/bank paths and effect defaults (`reverb=1`, `chorus=1`). |
 | `synth_engine.py` | Unicorn boot sequences, VxD/COS and WDM service stubs, `CreativeSynth`/`CreativeWdmSynth` lifecycle, MIDI send and render API. |
 | `midiio.py` | Portable live-MIDI input through `python-rtmidi` (WinMM/CoreMIDI/ALSA/JACK). |
 | `le_image.py` | Linear Executable (LE) image loader with relocations/fixups. |

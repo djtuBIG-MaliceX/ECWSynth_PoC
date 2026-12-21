@@ -675,18 +675,18 @@ Examples:
     effects.add_argument(
         "--reverb",
         type=int,
-        default=0,
+        default=1,
         choices=(0, 1, 2, 3),
         metavar="0-3",
-        help="Driver software reverb level: 0=off, 1..3 increasing wet level (default: 0)",
+        help="Driver software reverb level: 0=off, 1..3 increasing wet level (default: 1)",
     )
     effects.add_argument(
         "--chorus",
         type=int,
-        default=0,
+        default=1,
         choices=(0, 1, 2, 3),
         metavar="0-3",
-        help="Driver software chorus level: 0=off, 1=low, 2=full, 3=low (same as 1) (default: 0)",
+        help="Driver software chorus level: 0=off, 1=low, 2=full, 3=low (same as 1) (default: 1)",
     )
     effects.add_argument(
         "--spatial",

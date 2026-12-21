@@ -32,8 +32,8 @@ struct Options {
     int velocity = 100;
     double hold = 0.8;
 
-    int reverb = 0;
-    int chorus = 0;
+    int reverb = 1;
+    int chorus = 1;
     int spatial = 0;
 
     bool list_devices = false;

@@ -807,8 +807,8 @@ private:
     std::uint32_t sequence_ = 0;
     std::vector<std::uint8_t> chunk_;
 
-    std::atomic<int> reverb_ { 0 };
-    std::atomic<int> chorus_ { 0 };
+    std::atomic<int> reverb_ { 1 };
+    std::atomic<int> chorus_ { 1 };
     std::atomic<int> spatial_ { 0 };
     std::atomic<float> gain_ { 1.0f };
     std::uint32_t appliedFlags_ = 0xFFFFFFFFu;
