@@ -12,6 +12,9 @@ on:
       - '.github/workflows/nightly.yml'
       - '.gitmodules'
       - 'extern/Catch2'
+      - 'extern/clap'
+      - 'cpp/clap/Info.plist.in'
+      - 'cpp/clap/linux-clap.version'
   workflow_dispatch:
 
 permissions:
@@ -50,6 +53,7 @@ jobs:
           cmake --build build-win32 --parallel
           test -f build-win32/bin/ecwsynth.exe
           test -f build-win32/bin/ECWSynth.dll
+          test -f build-win32/bin/ECWSynth.clap
           test -f build-win32/bin/ecwsynth_tests.exe
           test -f native/bin/ecwsynth-worker.exe
           ./build-win32/bin/ecwsynth.exe --help >/dev/null
@@ -70,6 +74,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
           Copy-Item build-win32/bin/ecwsynth.exe $stage
           Copy-Item build-win32/bin/ECWSynth.dll $stage
+          Copy-Item build-win32/bin/ECWSynth.clap $stage
           if (-not (Test-Path config.ini)) { throw "config.ini is missing from the repository" }
           if (-not (Test-Path driver/PLACE_FILES_HERE.md)) { throw "driver/PLACE_FILES_HERE.md is missing from the repository" }
           Copy-Item config.ini $stage
@@ -118,6 +123,7 @@ jobs:
           cmake --build build-win64 --parallel
           test -f build-win64/bin/ecwsynth.exe
           test -f build-win64/bin/ECWSynth.dll
+          test -f build-win64/bin/ECWSynth.clap
           test -f build-win64/bin/ecwsynth_tests.exe
           ./build-win64/bin/ecwsynth.exe --help >/dev/null
           ctest --test-dir build-win64 --output-on-failure
@@ -129,6 +135,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
           Copy-Item build-win64/bin/ecwsynth.exe $stage
           Copy-Item build-win64/bin/ECWSynth.dll $stage
+          Copy-Item build-win64/bin/ECWSynth.clap $stage
           New-Item -ItemType Directory -Force -Path "$stage/driver" | Out-Null
           Copy-Item worker/ecwsynth-worker.exe "$stage/driver/"
           if (-not (Test-Path config.ini)) { throw "config.ini is missing from the repository" }
@@ -182,9 +189,10 @@ jobs:
             -DECWSYNTH_BUILD_TESTS=ON
           cmake --build build-win-arm64 --parallel
           file build-win-arm64/bin/ecwsynth.exe build-win-arm64/bin/ECWSynth.dll \
-            build-win-arm64/bin/ecwsynth_tests.exe
+            build-win-arm64/bin/ECWSynth.clap build-win-arm64/bin/ecwsynth_tests.exe
           file build-win-arm64/bin/ecwsynth.exe | grep -q "ARM64"
           file build-win-arm64/bin/ECWSynth.dll | grep -q "ARM64"
+          file build-win-arm64/bin/ECWSynth.clap | grep -q "ARM64"
           file build-win-arm64/bin/ecwsynth_tests.exe | grep -q "ARM64"
 
       - name: Package ARM64 Windows archive
@@ -194,6 +202,7 @@ jobs:
           mkdir -p "$stage/driver" dist
           cp build-win-arm64/bin/ecwsynth.exe "$stage/"
           cp build-win-arm64/bin/ECWSynth.dll "$stage/"
+          cp build-win-arm64/bin/ECWSynth.clap "$stage/"
           test -f config.ini
           test -f driver/PLACE_FILES_HERE.md
           cp config.ini "$stage/"
@@ -254,6 +263,7 @@ jobs:
             -DECWSYNTH_BUILD_TESTS=ON
           cmake --build build-linux-x64 --parallel
           file build-linux-x64/bin/ecwsynth
+          test -f build-linux-x64/bin/ECWSynth.clap
           ./build-linux-x64/bin/ecwsynth --help >/dev/null
           ctest --test-dir build-linux-x64 --output-on-failure
 
@@ -263,6 +273,7 @@ jobs:
           stage="stage/ECWSynth-linux-x64"
           mkdir -p "$stage/driver" dist
           cp build-linux-x64/bin/ecwsynth "$stage/"
+          cp build-linux-x64/bin/ECWSynth.clap "$stage/"
           case "$(uname -m)" in
             x86_64|amd64|i386|i686)
               cp worker/ecwsynth-worker.exe "$stage/driver/"
@@ -328,6 +339,7 @@ jobs:
           cmake --build build-linux-x86 --parallel
           file build-linux-x86/bin/ecwsynth
           file build-linux-x86/bin/ecwsynth | grep -Eq "ELF 32-bit.*Intel"
+          test -f build-linux-x86/bin/ECWSynth.clap
           ./build-linux-x86/bin/ecwsynth --help >/dev/null
           ctest --test-dir build-linux-x86 --output-on-failure
 
@@ -337,6 +349,7 @@ jobs:
           stage="stage/ECWSynth-linux-x86"
           mkdir -p "$stage/driver" dist
           cp build-linux-x86/bin/ecwsynth "$stage/"
+          cp build-linux-x86/bin/ECWSynth.clap "$stage/"
           test -f config.ini
           test -f driver/PLACE_FILES_HERE.md
           cp config.ini "$stage/"
@@ -395,6 +408,7 @@ jobs:
           cmake --build build-linux-arm64 --parallel
           file build-linux-arm64/bin/ecwsynth
           file build-linux-arm64/bin/ecwsynth | grep -Eq "ELF 64-bit.*ARM aarch64"
+          test -f build-linux-arm64/bin/ECWSynth.clap
           qemu-aarch64 -L /usr/aarch64-linux-gnu \
             build-linux-arm64/bin/ecwsynth_tests --reporter compact
 
@@ -404,6 +418,7 @@ jobs:
           stage="stage/ECWSynth-linux-arm64"
           mkdir -p "$stage/driver" dist
           cp build-linux-arm64/bin/ecwsynth "$stage/"
+          cp build-linux-arm64/bin/ECWSynth.clap "$stage/"
           test -f config.ini
           test -f driver/PLACE_FILES_HERE.md
           cp config.ini "$stage/"
@@ -462,6 +477,7 @@ jobs:
           cmake --build build-linux-armhf --parallel
           file build-linux-armhf/bin/ecwsynth
           file build-linux-armhf/bin/ecwsynth | grep -Eq "ELF 32-bit.*ARM"
+          test -f build-linux-armhf/bin/ECWSynth.clap
           qemu-arm -L /usr/arm-linux-gnueabihf \
             build-linux-armhf/bin/ecwsynth_tests --reporter compact
 
@@ -471,6 +487,7 @@ jobs:
           stage="stage/ECWSynth-linux-armhf"
           mkdir -p "$stage/driver" dist
           cp build-linux-armhf/bin/ecwsynth "$stage/"
+          cp build-linux-armhf/bin/ECWSynth.clap "$stage/"
           test -f config.ini
           test -f driver/PLACE_FILES_HERE.md
           cp config.ini "$stage/"
@@ -499,6 +516,7 @@ jobs:
             -DECWSYNTH_BUILD_TESTS=ON
           cmake --build build-macos --parallel
           file build-macos/bin/ecwsynth
+          test -e build-macos/bin/ECWSynth.clap
           ./build-macos/bin/ecwsynth --help >/dev/null
           ctest --test-dir build-macos --output-on-failure
 
@@ -508,6 +526,7 @@ jobs:
           stage="stage/ECWSynth-macos"
           mkdir -p "$stage/driver" dist
           cp build-macos/bin/ecwsynth "$stage/"
+          cp -R build-macos/bin/ECWSynth.clap "$stage/"
           test -f config.ini
           test -f driver/PLACE_FILES_HERE.md
           cp config.ini "$stage/"
@@ -559,17 +578,17 @@ jobs:
           Automated nightly build from commit [\`${GITHUB_SHA}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}) on \`${GITHUB_REF_NAME}\`.
 
           Assets:
-          - \`ECWSynth-windows-x86.zip\` — 32-bit Windows CLI and 32-bit VST2 DLL (direct-linked; no worker)
-          - \`ECWSynth-windows-x64.zip\` — 64-bit Windows CLI, 64-bit VST2 DLL, and 32-bit worker under \`driver/\`
-          - \`ECWSynth-windows-arm64.zip\` — ARM64 Windows CLI and VST2 DLL (compiled engine; no worker or original drivers)
-          - \`ECWSynth-linux-x86.tar.gz\` — 32-bit Linux CLI (compiled engine; no worker)
-          - \`ECWSynth-linux-x64.tar.gz\` — 64-bit Linux CLI and 32-bit worker under \`driver/\` (x86 hosts; Wine required)
-          - \`ECWSynth-linux-arm64.tar.gz\` — ARM64 Linux CLI (compiled engine; no worker)
-          - \`ECWSynth-linux-armhf.tar.gz\` — ARMHF Linux CLI (compiled engine; no worker)
-          - \`ECWSynth-macos.tar.gz\` — macOS CLI (compiled engine; no worker)
+          - \`ECWSynth-windows-x86.zip\` — 32-bit Windows CLI, 32-bit VST2 DLL, and CLAP plugin (direct-linked; no worker)
+          - \`ECWSynth-windows-x64.zip\` — 64-bit Windows CLI, 64-bit VST2 DLL, CLAP plugin, and 32-bit worker under \`driver/\`
+          - \`ECWSynth-windows-arm64.zip\` — ARM64 Windows CLI, VST2 DLL, and CLAP plugin (compiled engine; no worker or original drivers)
+          - \`ECWSynth-linux-x86.tar.gz\` — 32-bit Linux CLI and CLAP plugin (compiled engine; no worker)
+          - \`ECWSynth-linux-x64.tar.gz\` — 64-bit Linux CLI, CLAP plugin, and 32-bit worker under \`driver/\` (x86 hosts; Wine required for mapped drivers)
+          - \`ECWSynth-linux-arm64.tar.gz\` — ARM64 Linux CLI and CLAP plugin (compiled engine; no worker)
+          - \`ECWSynth-linux-armhf.tar.gz\` — ARMHF Linux CLI and CLAP plugin (compiled engine; no worker)
+          - \`ECWSynth-macos.tar.gz\` — macOS CLI and CLAP bundle (compiled engine; no worker)
           - \`SHA256SUMS\` — SHA-256 checksums
 
-          Every archive includes the sample default \`config.ini\` and \`driver/PLACE_FILES_HERE.md\` (place the ECW bank and optional Creative driver files there). \`driver/ecwsynth-worker.exe\` is included only in the 64-bit x86 Windows and 64-bit x86 Linux archives (Linux requires Wine). 32-bit Windows/Linux, ARM, and macOS archives use the compiled CTAUD9X engine directly and do not include the worker.
+          Every archive includes the sample default \`config.ini\`, \`driver/PLACE_FILES_HERE.md\`, and the CLAP plugin (\`ECWSynth.clap\`; a \`.clap\` bundle on macOS); place the ECW bank and optional Creative driver files under \`driver/\`. \`driver/ecwsynth-worker.exe\` is included only in the 64-bit x86 Windows and 64-bit x86 Linux archives (Linux requires Wine). 32-bit Windows/Linux, ARM, and macOS archives use the compiled CTAUD9X engine directly and do not include the worker.
           EOF
           gh release delete nightly --yes --cleanup-tag >/dev/null 2>&1 || true
           gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" >/dev/null 2>&1 || true

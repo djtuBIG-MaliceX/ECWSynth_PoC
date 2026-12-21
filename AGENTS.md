@@ -24,7 +24,7 @@ Two layers:
    - Realtime sounddevice output, optional simultaneous WAV recording, and keyboard `W` toggle for auto-numbered WAV logging.
    - Offline MIDI-file-to-WAV rendering.
    - Linear resampling fallback when output device rejects 22050 Hz.
-3. **`cpp/` + root `CMakeLists.txt` — C++ CLI and Windows VST2 (x86 32/64-bit and ARM64)**
+3. **`cpp/` + root `CMakeLists.txt` — C++ CLI, Windows VST2 (x86 32/64-bit and ARM64), and multiplatform CLAP**
    - `ecwsynth` CLI: 32-bit Windows builds link `ecw_synth_core` directly (`ECW_DIRECT_NATIVE`); 64-bit x86 Windows and 64-bit x86 Linux builds use the same binary worker protocol via `WorkerSynth` (Windows: `ecwsynth-worker.exe`; Linux: Wine + `winepath`/`Z:` conversion). ARM Windows/Linux, macOS, and 32-bit non-Windows builds compile `native/src/vxd_compiled.cpp` directly (`ECW_COMPILED_DIRECT`); these targets have no Unicorn fallback and cannot load the original x86 driver images (WDM/mapped VxD requests are rejected). The C++ CLI has no Unicorn fallback; worker-backed builds fail to start if the worker (or Wine) is unavailable. `--driver decompiled` is the default; `--driver vxd` uses the compiled VxD engine unless an explicit `--vxd PATH` (CLI) or `vxd=` with `driver=vxd` (config.ini) activates the mapped native VxD loader; `--driver decompiled` treats `--vxd` and `--wdm` as no-ops; `--driver wdm` uses the runtime-mapped WDM path on x86 targets.
    - C++ CLI implements equivalent options, offline MIDI-file/test-note WAV rendering (matching Python WAV bytes), and platform live MIDI/audio: Windows WinMM MIDI + waveOut; Linux ALSA sequencer + ALSA PCM (optional at compile time); macOS CoreMIDI + AudioQueue.
    - `ECWSynth.dll` VST2 (`cpp/vst2/plugin.cpp`, `cpp/vst2/vst2_abi.h`): Windows MODULE for x86 32/64-bit and ARM64 hosts, independent VST 2.4 ABI header (no Steinberg SDK), synth with 4 parameters (reverb/chorus/spatial/gain), chunk save/restore, MIDI/GM-reset SysEx, linear resampling from 22050 Hz to host rate. The 32-bit DLL links `ecw_synth_core` directly. The 64-bit x86 DLL compiles `native/src/vxd_compiled.cpp` directly for the default decompiled engine and includes `ecwcli::SynthBackend`/`ecwsynth-worker.exe` (with executable/DLL-relative lookup including `native/bin/` and `driver/`) only for config-driven mapped VxD or WDM selection. ARM64 DLLs always compile the CTAUD9X reconstruction directly (`ECW_COMPILED_DIRECT`) with no worker or original driver files. VST2 is built for Windows only (not Linux/macOS); supports simultaneous synth instances with no fixed cap (VST MIDI Driver creates 2, foo_midi creates 3; 64-bit x86 mapped-driver configurations use worker processes). Compiled VxD instances are independent C++ state machines; WDM instances use per-instance relocated image/arena mappings and a global driver-execution mutex.
@@ -49,7 +49,7 @@ The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a 
 | `native/src/worker_main.cpp` | Stdio protocol (`BOOT`, `MIDI`, `SYSEX`, `EFFECTS`, `GET_FLAGS`, `RENDER`, `CLOSE`) for the Python client |
 | `native/src/x86_helpers.S` | i386 import stubs, 16-bit thunk/int20 dispatch helpers (`-mstackrealign` ABI) |
 | `synth_cli.py` | `_ensure_local_venv`; `list_audio_outputs`; `select_audio_output`; `next_output_wav_path`; `WavRecorder`; `WavLogController`; `_enable_posix_cbreak`/`poll_console_keys`; `parse_hex_bytes`; `load_midi_events`; `build_parser`; `main`; `run_midi_file`; `run_realtime`; `LinearResampler` |
-| `CMakeLists.txt` | Root C++ build: `ecwsynth` CLI and Windows x86 32/64-bit / ARM64 `ECWSynth.dll` VST2; 32-bit Windows direct `ecw_synth_core`, compiled-native targets (`ECW_COMPILED_DIRECT`) for ARM/macOS/32-bit non-Windows, and x86_64 worker builds; optional `ecwsynth-worker` target |
+| `CMakeLists.txt` | Root C++ build: `ecwsynth` CLI, Windows x86 32/64-bit / ARM64 `ECWSynth.dll` VST2, and multiplatform `ECWSynth.clap` CLAP; 32-bit Windows direct `ecw_synth_core`, compiled-native targets (`ECW_COMPILED_DIRECT`) for ARM/macOS/32-bit non-Windows, and x86_64 worker builds; optional `ecwsynth-worker` target |
 | `cpp/src/cli_main.cpp` | C++ CLI main, offline MIDI-file/test-note rendering, realtime loop, console W toggle |
 | `cpp/src/synth_backend.cpp` | `DirectSynth` (32-bit Windows `ecw::Synth`), `CompiledDirectSynth` (`ECW_COMPILED_DIRECT` ARM/macOS/32-bit non-Windows `CompiledVxdSynth`), and `WorkerSynth` (x86_64 Windows/Linux worker process) |
 | `cpp/src/synth_host.cpp` | GM reset/SysEx translation, effects helpers, shared by CLI |
@@ -59,6 +59,7 @@ The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a 
 | `cpp/src/audio_win.cpp` / `audio_alsa.cpp` / `audio_macos.cpp` | Platform live audio output + linear resampler |
 | `cpp/src/midi_win.cpp` / `midi_alsa.cpp` / `midi_macos.cpp` | Platform live MIDI input (short + SysEx) |
 | `cpp/vst2/vst2_abi.h` / `plugin.cpp` | Independent VST 2.4 ABI header and Windows 32/64-bit VST2 synth wrapper (64-bit compiles decompiled VxD directly; worker backend only for mapped VxD/WDM configs) |
+| `cpp/clap/plugin.cpp` / `Info.plist.in` | Multiplatform CLAP 1.2.11 plugin wrapper using `extern/clap`; compiled VxD default on all targets, worker backend for mapped configs on x86_64 Windows/Linux, macOS `.clap` bundle plist |
 | `midiio.py` | `rtmidi_import_error`; `available_midi_backends`; `resolve_midi_backend`; polling `RtMidiInput` (short + SysEx); `open_midi_input`; `list_midi_inputs`/`select_midi_input` |
 | `le_image.py` | LE/MZ loader + relocation/fixup application (`load_le(vxd_path, BASE)`) |
 | `pe_image.py` | 32-bit PE image loader + import table parser (`load_pe(path, BASE)`) |
@@ -68,6 +69,7 @@ The synth's native format is **stereo 16-bit little-endian, 22,050 Hz**, with a 
 | `driver/Eapci4m.ecw` | Source driver 4 MB ECW bank; selected with `--ecw`. |
 | `driver/eapci8m.ecw` | Source driver 8 MB ECW bank; selected with `--ecw`. Requires the enlarged emulated heap. |
 | `pyproject.toml` | Project metadata/dependencies (`capstone`, `mido`, `numpy`, `python-rtmidi`, `sounddevice`, `unicorn`); `[tool.uv] package = false` so uv treats it as a virtual project. |
+| `extern/clap` | CLAP 1.2.11 header submodule used by the CLAP plugin target (`git submodule update --init --recursive`). |
 | `uv.lock` | uv lockfile for the dependency graph. |
 
 `synth_engine.py` defines the default asset paths relative to the script:

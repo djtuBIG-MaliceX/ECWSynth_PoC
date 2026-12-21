@@ -69,6 +69,13 @@ endif()
 add_library(ecw_compiled_core STATIC native/src/vxd_compiled.cpp)
 target_include_directories(ecw_compiled_core PUBLIC native/src)
 target_compile_options(ecw_compiled_core PRIVATE -O2 -fno-omit-frame-pointer)
+if(NOT WIN32)
+    set_target_properties(ecw_compiled_core PROPERTIES
+        POSITION_INDEPENDENT_CODE TRUE
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN TRUE
+    )
+endif()
 if(ECW_IS_X86)
     target_compile_options(ecw_compiled_core PRIVATE -msse2 -mfpmath=sse)
 endif()
@@ -201,6 +208,94 @@ if(WIN32)
     )
 else()
     message(STATUS "VST2 DLL is only built for Windows targets")
+endif()
+
+# CLAP is multiplatform: Linux/Windows produce ECWSynth.clap shared objects,
+# macOS produces an ECWSynth.clap bundle. Default compiled-VxD playback works
+# natively on all targets; x86_64 Windows/Linux also include the worker backend
+# for explicitly requested mapped VxD/WDM configurations.
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/extern/clap/include/clap/entry.h")
+    message(FATAL_ERROR
+        "CLAP submodule is missing; run: git submodule update --init --recursive")
+endif()
+
+set(ECW_CLAP_WORKER_BACKEND OFF)
+if(ECW_IS_X86 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT APPLE)
+    set(ECW_CLAP_WORKER_BACKEND ON)
+endif()
+
+add_library(ecwsynth-clap MODULE
+    cpp/clap/plugin.cpp
+    cpp/src/config.cpp
+    cpp/src/platform.cpp
+)
+target_include_directories(ecwsynth-clap PRIVATE
+    cpp/src
+    native/src
+    "${CMAKE_CURRENT_SOURCE_DIR}/extern/clap/include"
+)
+target_compile_options(ecwsynth-clap PRIVATE ${ECW_NATIVE_OPTIONS})
+if(NOT WIN32)
+    target_compile_options(ecwsynth-clap PRIVATE
+        -fvisibility=hidden
+        -fvisibility-inlines-hidden
+    )
+endif()
+
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+    target_compile_definitions(ecwsynth-clap PRIVATE ECW_CLAP_DIRECT_NATIVE=1)
+    target_link_libraries(ecwsynth-clap PRIVATE ecw_synth_core)
+elseif(ECW_CLAP_WORKER_BACKEND)
+    target_compile_definitions(ecwsynth-clap PRIVATE ECW_CLAP_WORKER_BACKEND=1)
+    target_sources(ecwsynth-clap PRIVATE cpp/src/synth_backend.cpp)
+    target_link_libraries(ecwsynth-clap PRIVATE ecw_compiled_core)
+else()
+    target_link_libraries(ecwsynth-clap PRIVATE ecw_compiled_core)
+endif()
+
+if(WIN32)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_link_options(ecwsynth-clap PRIVATE
+            -static-libgcc -static-libstdc++
+            -Wl,--push-state,-Bstatic,--whole-archive,-lwinpthread,--no-whole-archive,--pop-state
+            -Wl,--stack,4194304
+        )
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_link_options(ecwsynth-clap PRIVATE
+            -static-libgcc -static-libstdc++
+            -Wl,--stack,4194304
+        )
+    endif()
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(ecwsynth-clap PRIVATE Threads::Threads)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(ecwsynth-clap PRIVATE
+            "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cpp/clap/linux-clap.version"
+        )
+    endif()
+endif()
+
+if(APPLE)
+    set_target_properties(ecwsynth-clap PROPERTIES
+        OUTPUT_NAME "ECWSynth"
+        BUNDLE TRUE
+        BUNDLE_EXTENSION clap
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.ecwsynth.ecwsynth"
+        MACOSX_BUNDLE_BUNDLE_NAME "ECWSynth"
+        MACOSX_BUNDLE_BUNDLE_VERSION "1.0.0"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0.0"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/cpp/clap/Info.plist.in"
+        LIBRARY_OUTPUT_DIRECTORY "${ECW_BIN_DIR}"
+    )
+else()
+    set_target_properties(ecwsynth-clap PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "ECWSynth"
+        SUFFIX ".clap"
+        LIBRARY_OUTPUT_DIRECTORY "${ECW_BIN_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY "${ECW_BIN_DIR}"
+    )
 endif()
 
 option(ECWSYNTH_BUILD_TESTS "Build Catch2 unit tests" OFF)
