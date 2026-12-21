@@ -2,12 +2,14 @@
 
 #include <AudioToolbox/AudioQueue.h>
 #include <AudioToolbox/AudioToolbox.h>
+#include <Availability.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <mutex>

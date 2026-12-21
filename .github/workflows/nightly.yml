@@ -201,7 +201,7 @@ jobs:
             -DCMAKE_CXX_FLAGS=-m32 -DCMAKE_EXE_LINKER_FLAGS=-m32
           cmake --build build-linux-x86 --parallel
           file build-linux-x86/bin/ecwsynth
-          file build-linux-x86/bin/ecwsynth | grep -q "Intel 80386"
+          file build-linux-x86/bin/ecwsynth | grep -Eq "ELF 32-bit.*Intel"
           ./build-linux-x86/bin/ecwsynth --help >/dev/null
 
       - name: Package 32-bit Linux archive
