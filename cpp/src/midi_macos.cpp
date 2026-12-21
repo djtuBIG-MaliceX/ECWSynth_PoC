@@ -60,11 +60,11 @@ public:
 
     bool start(std::string& error) override
     {
-        if (client_ != nullptr)
+        if (client_ != 0)
             return true;
         if (MIDIClientCreate(CFSTR("ECWSynth"), nullptr, nullptr, &client_) != noErr) {
             error = "MIDIClientCreate failed";
-            client_ = nullptr;
+            client_ = 0;
             return false;
         }
         const ItemCount sourceCount = MIDIGetNumberOfSources();
@@ -92,13 +92,13 @@ public:
 
     void stop() override
     {
-        if (port_ != nullptr) {
+        if (port_ != 0) {
             MIDIPortDispose(port_);
-            port_ = nullptr;
+            port_ = 0;
         }
-        if (client_ != nullptr) {
+        if (client_ != 0) {
             MIDIClientDispose(client_);
-            client_ = nullptr;
+            client_ = 0;
         }
         sysexActive_ = false;
         sysexBuffer_.clear();
@@ -191,8 +191,8 @@ private:
     }
 
     int endpointIndex_ = 0;
-    MIDIClientRef client_ = nullptr;
-    MIDIPortRef port_ = nullptr;
+    MIDIClientRef client_ = 0;
+    MIDIPortRef port_ = 0;
     std::mutex mutex_;
     std::vector<MidiInputMessage> queue_;
     bool sysexActive_ = false;
@@ -207,7 +207,7 @@ private:
 std::vector<MidiInputDevice> listMidiInputDevices()
 {
     std::vector<MidiInputDevice> devices;
-    MIDIClientRef client = nullptr;
+    MIDIClientRef client = 0;
     if (MIDIClientCreate(CFSTR("ECWSynth"), nullptr, nullptr, &client) != noErr)
         return devices;
     const ItemCount count = MIDIGetNumberOfSources();
