@@ -34,6 +34,7 @@ jobs:
         with:
           msystem: MINGW32
           update: true
+          cache: true
           install: >-
             mingw-w64-i686-gcc
             mingw-w64-i686-cmake
@@ -96,6 +97,7 @@ jobs:
         with:
           msystem: MINGW64
           update: true
+          cache: true
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-cmake
@@ -151,12 +153,23 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Cache llvm-mingw ARM64 cross toolchain
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64
+          key: ${{ runner.os }}-llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64
+
       - name: Install llvm-mingw ARM64 cross toolchain
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           curl -fsSL -o llvm-mingw.tar.xz \
             https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
           tar -xf llvm-mingw.tar.xz
+
+      - name: Add llvm-mingw ARM64 toolchain to PATH
+        run: |
           echo "$PWD/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin" >> "$GITHUB_PATH"
 
       - name: Build ARM64 Windows CLI, VST2, and Catch2 tests
@@ -203,6 +216,24 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Compute x64 apt cache week
+        id: apt-week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare x64 apt cache directories
+        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives /var/lib/apt/lists
+
+      - name: Cache x64 apt packages and indexes
+        id: apt-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/apt/archives
+            /var/lib/apt/lists
+          key: ${{ runner.os }}-apt-x64-${{ steps.apt-week.outputs.week }}-${{ hashFiles('.github/workflows/nightly.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-apt-x64-
+
       - uses: actions/download-artifact@v4
         with:
           name: ecwsynth-worker
@@ -210,8 +241,11 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
+          if [ "${{ steps.apt-cache.outputs.cache-hit }}" != "true" ]; then
+            sudo apt-get update
+          fi
           sudo apt-get install -y cmake ninja-build g++ pkg-config libasound2-dev
+          sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives /var/lib/apt/lists
 
       - name: Build 64-bit Linux CLI and Catch2 tests
         run: |
@@ -255,12 +289,33 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Compute x86 apt cache week
+        id: apt-week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare x86 apt cache directories
+        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives /var/lib/apt/lists
+
+      - name: Cache x86 apt packages and indexes
+        id: apt-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/apt/archives
+            /var/lib/apt/lists
+          key: ${{ runner.os }}-apt-x86-${{ steps.apt-week.outputs.week }}-${{ hashFiles('.github/workflows/nightly.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-apt-x86-
+
       - name: Install 32-bit build dependencies
         run: |
           sudo dpkg --add-architecture i386
-          sudo apt-get update
+          if [ "${{ steps.apt-cache.outputs.cache-hit }}" != "true" ]; then
+            sudo apt-get update
+          fi
           sudo apt-get install -y cmake ninja-build pkg-config g++ \
             gcc-multilib g++-multilib libasound2-dev libasound2-dev:i386
+          sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives /var/lib/apt/lists
 
       - name: Build 32-bit Linux CLI and Catch2 tests
         env:
@@ -303,10 +358,31 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Compute ARM64 apt cache week
+        id: apt-week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare ARM64 apt cache directories
+        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives /var/lib/apt/lists
+
+      - name: Cache ARM64 apt packages and indexes
+        id: apt-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/apt/archives
+            /var/lib/apt/lists
+          key: ${{ runner.os }}-apt-arm64-${{ steps.apt-week.outputs.week }}-${{ hashFiles('.github/workflows/nightly.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-apt-arm64-
+
       - name: Install ARM64 Linux cross build dependencies
         run: |
-          sudo apt-get update
+          if [ "${{ steps.apt-cache.outputs.cache-hit }}" != "true" ]; then
+            sudo apt-get update
+          fi
           sudo apt-get install -y cmake ninja-build g++-aarch64-linux-gnu qemu-user
+          sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives /var/lib/apt/lists
 
       - name: Build ARM64 Linux CLI and Catch2 tests
         run: |
@@ -349,10 +425,31 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Compute ARMHF apt cache week
+        id: apt-week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare ARMHF apt cache directories
+        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives /var/lib/apt/lists
+
+      - name: Cache ARMHF apt packages and indexes
+        id: apt-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/apt/archives
+            /var/lib/apt/lists
+          key: ${{ runner.os }}-apt-armhf-${{ steps.apt-week.outputs.week }}-${{ hashFiles('.github/workflows/nightly.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-apt-armhf-
+
       - name: Install ARMHF Linux cross build dependencies
         run: |
-          sudo apt-get update
+          if [ "${{ steps.apt-cache.outputs.cache-hit }}" != "true" ]; then
+            sudo apt-get update
+          fi
           sudo apt-get install -y cmake ninja-build g++-arm-linux-gnueabihf qemu-user
+          sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives /var/lib/apt/lists
 
       - name: Build ARMHF Linux CLI and Catch2 tests
         run: |
