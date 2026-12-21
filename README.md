@@ -125,6 +125,8 @@ By default, `--midi` and `--audio` both use numeric index `0` into the currently
 
 The root `CMakeLists.txt` builds the C++ CLI, Windows VST2 DLL, and multiplatform CLAP plugin. On Windows these commands use the **MSYS2 MinGW-w64** toolchains: run the 32-bit build from the **MSYS2 MinGW 32-bit** shell (`mingw32\bin` on `PATH`) and the 64-bit build from the **MSYS2 MinGW 64-bit** shell (`mingw64\bin` on `PATH`). The explicit `i686-w64-mingw32-*` / `x86_64-w64-mingw32-*` compiler names also work with another MinGW-w64 distribution or cross-toolchain. `MinGW Makefiles` selects `mingw32-make`; no MSYS runtime is linked into the output.
 
+Release builds (`-DCMAKE_BUILD_TYPE=Release`) use `-O3`, LTO when the toolchain supports it, function/data section garbage collection, and stripped outputs to balance playback speed with smaller binaries. Disable LTO with `-DECWSYNTH_ENABLE_LTO=OFF` for toolchains that cannot link LTO objects.
+
 Initialize the dependency submodules first (CLAP headers under `extern/clap`, plus Catch2 for tests):
 
 ```bash

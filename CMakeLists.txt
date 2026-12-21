@@ -20,10 +20,54 @@ if(ECW_SYSTEM_PROCESSOR_LOWER MATCHES "^(arm|arm64|aarch64|armv)")
 elseif(APPLE OR (NOT WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4))
     set(ECW_COMPILED_DIRECT ON)
 endif()
-set(ECW_NATIVE_OPTIONS -O2 -fno-omit-frame-pointer)
+option(ECWSYNTH_ENABLE_LTO "Enable interprocedural optimization for Release builds when supported" ON)
+if(ECWSYNTH_ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT ECW_IPO_SUPPORTED OUTPUT ECW_IPO_OUTPUT LANGUAGES CXX)
+    if(ECW_IPO_SUPPORTED)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL TRUE)
+    else()
+        message(STATUS "LTO unavailable: ${ECW_IPO_OUTPUT}")
+    endif()
+endif()
+
+# Release builds prioritize both playback throughput and binary size:
+# -O3 for hot synth/audio paths, section GC + LTO to remove unused code,
+# and stripped shared/executable outputs. Frame pointers stay enabled only in
+# debug builds.
+set(ECW_OPTIMIZATION_OPTIONS
+    "$<$<CONFIG:Release>:-O3>"
+    "$<$<CONFIG:MinSizeRel>:-Os>"
+    "$<$<CONFIG:Debug>:-O2>"
+    "$<$<CONFIG:Debug>:-fno-omit-frame-pointer>"
+)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    list(APPEND ECW_OPTIMIZATION_OPTIONS -O2 -fno-omit-frame-pointer)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    list(APPEND ECW_OPTIMIZATION_OPTIONS -ffunction-sections -fdata-sections)
+endif()
+set(ECW_NATIVE_OPTIONS ${ECW_OPTIMIZATION_OPTIONS})
 if(ECW_IS_X86)
     list(APPEND ECW_NATIVE_OPTIONS -mstackrealign)
 endif()
+
+function(ecw_apply_release_link_options target)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        if(APPLE)
+            target_link_options(${target} PRIVATE
+                "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,-dead_strip>"
+                "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,-x>"
+            )
+        else()
+            target_link_options(${target} PRIVATE
+                "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,--gc-sections>"
+                "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,-s>"
+            )
+        endif()
+    endif()
+endfunction()
 set(ECW_BIN_DIR "${CMAKE_BINARY_DIR}/bin")
 
 if(WIN32)
@@ -64,11 +108,12 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
         OUTPUT_NAME "ecwsynth-worker"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/native/bin"
     )
+    ecw_apply_release_link_options(ecwsynth-worker)
 endif()
 
 add_library(ecw_compiled_core STATIC native/src/vxd_compiled.cpp)
 target_include_directories(ecw_compiled_core PUBLIC native/src)
-target_compile_options(ecw_compiled_core PRIVATE -O2 -fno-omit-frame-pointer)
+target_compile_options(ecw_compiled_core PRIVATE ${ECW_OPTIMIZATION_OPTIONS})
 if(NOT WIN32)
     set_target_properties(ecw_compiled_core PROPERTIES
         POSITION_INDEPENDENT_CODE TRUE
@@ -114,11 +159,12 @@ target_include_directories(ecwsynth PRIVATE native/src cpp/src)
 set_target_properties(ecwsynth PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${ECW_BIN_DIR}"
 )
+target_compile_options(ecwsynth PRIVATE ${ECW_OPTIMIZATION_OPTIONS})
 
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     target_compile_definitions(ecwsynth PRIVATE ECW_DIRECT_NATIVE=1)
     target_link_libraries(ecwsynth PRIVATE ecw_synth_core winmm)
-    target_compile_options(ecwsynth PRIVATE ${ECW_NATIVE_OPTIONS})
+    target_compile_options(ecwsynth PRIVATE -mstackrealign)
     target_link_options(ecwsynth PRIVATE
         -static -static-libgcc -static-libstdc++
         -Wl,--stack,4194304
@@ -163,6 +209,7 @@ else()
     find_package(Threads REQUIRED)
     target_link_libraries(ecwsynth PRIVATE Threads::Threads)
 endif()
+ecw_apply_release_link_options(ecwsynth)
 
 if(WIN32)
     add_library(ecwsynth-vst2 MODULE cpp/vst2/plugin.cpp
@@ -206,6 +253,7 @@ if(WIN32)
         LIBRARY_OUTPUT_DIRECTORY "${ECW_BIN_DIR}"
         RUNTIME_OUTPUT_DIRECTORY "${ECW_BIN_DIR}"
     )
+    ecw_apply_release_link_options(ecwsynth-vst2)
 else()
     message(STATUS "VST2 DLL is only built for Windows targets")
 endif()
@@ -297,6 +345,7 @@ else()
         RUNTIME_OUTPUT_DIRECTORY "${ECW_BIN_DIR}"
     )
 endif()
+ecw_apply_release_link_options(ecwsynth-clap)
 
 option(ECWSYNTH_BUILD_TESTS "Build Catch2 unit tests" OFF)
 if(ECWSYNTH_BUILD_TESTS)

@@ -10,7 +10,31 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-set(ECW_NATIVE_COMMON_OPTIONS -O2 -mstackrealign -fno-omit-frame-pointer)
+option(ECWSYNTH_ENABLE_LTO "Enable interprocedural optimization for Release builds when supported" ON)
+if(ECWSYNTH_ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT ECW_IPO_SUPPORTED OUTPUT ECW_IPO_OUTPUT LANGUAGES CXX)
+    if(ECW_IPO_SUPPORTED)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL TRUE)
+    else()
+        message(STATUS "LTO unavailable: ${ECW_IPO_OUTPUT}")
+    endif()
+endif()
+
+set(ECW_NATIVE_COMMON_OPTIONS
+    "$<$<CONFIG:Release>:-O3>"
+    "$<$<CONFIG:MinSizeRel>:-Os>"
+    "$<$<CONFIG:Debug>:-O2>"
+    "$<$<CONFIG:Debug>:-fno-omit-frame-pointer>"
+    -mstackrealign
+)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    list(APPEND ECW_NATIVE_COMMON_OPTIONS -O2 -fno-omit-frame-pointer)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    list(APPEND ECW_NATIVE_COMMON_OPTIONS -ffunction-sections -fdata-sections)
+endif()
 
 add_library(ecw_synth_core STATIC
     src/image_loader.cpp
@@ -34,6 +58,8 @@ target_link_options(ecwsynth-worker PRIVATE
     -static -static-libgcc -static-libstdc++
     -Wl,--stack,4194304
     -Wl,--disable-dynamicbase,--image-base=0x400000
+    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,--gc-sections>"
+    "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,-s>"
 )
 
 set_target_properties(ecwsynth-worker PROPERTIES
