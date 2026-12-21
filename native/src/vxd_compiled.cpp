@@ -2565,21 +2565,21 @@ void Engine::fn_3c390()
     }
 
     const u32 flags = r32(flagsPtr);
-    // The original 3c390 relies on stack argument slots surviving fn_40ad0 /
-    // fn_4e040. Both callees reuse those slots as locals, which leaves EAX
-    // holding only the chorus bit after 40ad0 and 0xB3 after 4e040. Match the
-    // resulting effective priority (chorus > reverb > spatial) exactly.
-    if ((flags & 0x300u) != 0) {
+    // Fix for issue #3: preserve the intended effect chain instead of the
+    // original VxD's clobbered-EAX priority bug. In the original 3c390,
+    // fn_40ad0/fn_4e040 reused the caller's stack argument slots and left EAX
+    // holding only the chorus bit after 40ad0 and 0xB3 after 4e040, so chorus
+    // suppressed reverb and spatializer and reverb suppressed spatializer.
+    // Apply each enabled effect independently using the preserved flags word.
+    if ((flags & 0x300u) != 0)
         fn_40ad0(r32(renderer + kRendererChorus), mixOut, flags);
-    } else if ((flags & 0x30000u) != 0) {
+    if ((flags & 0x30000u) != 0)
         fn_4e040(r32(renderer + kRendererReverb), mixOut, flags);
-    } else {
-        const u32 spatial = flags & 3u;
-        if (spatial == 1)
-            fn_40cd0(r32(renderer + kRendererSpatial1), mixOut);
-        else if (spatial == 2)
-            fn_61220(r32(renderer + kRendererSpatial2), mixOut);
-    }
+    const u32 spatial = flags & 3u;
+    if (spatial == 1)
+        fn_40cd0(r32(renderer + kRendererSpatial1), mixOut);
+    else if (spatial == 2)
+        fn_61220(r32(renderer + kRendererSpatial2), mixOut);
 
     fn_3cc80(r32(renderer + kRendererDest), mixOut);
 }
