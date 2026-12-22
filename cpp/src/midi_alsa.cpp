@@ -45,9 +45,17 @@ std::vector<MidiInputDevice> enumeratePorts()
         snd_seq_port_info_set_port(portInfo, -1);
         while (snd_seq_query_next_port(seq, portInfo) >= 0) {
             const unsigned int caps = snd_seq_port_info_get_capability(portInfo);
+            // A usable MIDI source must be readable and accept read
+            // subscriptions; the kernel rejects connect_from() on ports
+            // without SUBS_READ (e.g. PipeWire seq ports expose READ|WRITE
+            // only), so listing them would only produce start() failures.
             if ((caps & SND_SEQ_PORT_CAP_READ) == 0)
                 continue;
+            if ((caps & SND_SEQ_PORT_CAP_SUBS_READ) == 0)
+                continue;
             if ((caps & SND_SEQ_PORT_CAP_NO_EXPORT) != 0)
+                continue;
+            if ((caps & SND_SEQ_PORT_CAP_INACTIVE) != 0)
                 continue;
             const unsigned int type = snd_seq_port_info_get_type(portInfo);
             if ((type & SND_SEQ_PORT_TYPE_MIDI_GENERIC) == 0)

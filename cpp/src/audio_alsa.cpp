@@ -19,6 +19,25 @@ std::string toLower(std::string text)
     return text;
 }
 
+// Devices that cannot produce audible stereo output for this CLI:
+// "null" discards samples; rate-converter/DSP/channel plugins and the
+// OSS/USB-stream routes are routing plugins rather than output endpoints;
+// "surround*" devices are multichannel while the CLI stream is stereo.
+bool isSkippedAudioDevice(const std::string& name)
+{
+    if (name == "null")
+        return true;
+    static const char* const routeOnly[] = {
+        "lavrate", "samplerate", "speexrate", "speex",
+        "upmix", "vdownmix", "oss", "usbstream",
+    };
+    for (const char* skip : routeOnly) {
+        if (name == skip)
+            return true;
+    }
+    return name.rfind("surround", 0) == 0;
+}
+
 class AlsaAudioStream final : public AudioStream {
 public:
     AlsaAudioStream(snd_pcm_t* pcm, int sampleRate)
@@ -38,22 +57,31 @@ public:
         while (frames > 0) {
             const snd_pcm_sframes_t written = snd_pcm_writei(
                 pcm_, cursor, frames);
-            if (written < 0) {
-                if (written == -EPIPE)
-                    snd_pcm_prepare(pcm_);
-                else if (written == -ESTRPIPE) {
-                    while (snd_pcm_resume(pcm_) == -EAGAIN)
-                        snd_pcm_wait(pcm_, 100);
-                    snd_pcm_prepare(pcm_);
-                } else {
-                    snd_pcm_recover(pcm_, static_cast<int>(written), 1);
-                }
+            if (written >= 0) {
+                if (written == 0)
+                    break;
+                cursor += written * 2;
+                frames -= static_cast<std::size_t>(written);
                 continue;
             }
-            if (written == 0)
+            if (written == -EPIPE) {
+                if (snd_pcm_prepare(pcm_) < 0)
+                    break;
                 continue;
-            cursor += written * 2;
-            frames -= static_cast<std::size_t>(written);
+            }
+            if (written == -ESTRPIPE) {
+                while (snd_pcm_resume(pcm_) == -EAGAIN) {
+                    if (snd_pcm_wait(pcm_, 100) < 0)
+                        break;
+                }
+                if (snd_pcm_prepare(pcm_) < 0)
+                    break;
+            } else if (snd_pcm_recover(pcm_, static_cast<int>(written), 1)
+                       != 0) {
+                // Unrecoverable error (device gone, bad stream state): stop
+                // writing instead of spinning forever on the same failure.
+                break;
+            }
         }
     }
 
@@ -104,33 +132,61 @@ bool configureRate(snd_pcm_t* pcm, int rate, int& actual)
 
 std::vector<AudioDevice> listAudioDevices()
 {
-    std::vector<AudioDevice> devices;
+    std::vector<AudioDevice> outputs;
+    std::vector<AudioDevice> systemDefault;
+    std::vector<std::string> seenDescriptions;
     void** hints = nullptr;
     if (snd_device_name_hint(-1, "pcm", &hints) != 0 || hints == nullptr)
-        return devices;
+        return outputs;
     for (void** hint = hints; *hint != nullptr; ++hint) {
         char* name = snd_device_name_get_hint(*hint, "NAME");
         char* desc = snd_device_name_get_hint(*hint, "DESC");
         char* ioid = snd_device_name_get_hint(*hint, "IOID");
         const std::string nameText = name ? name : "";
         const std::string ioText = ioid ? ioid : "";
-        if (!nameText.empty() && ioText != "Input") {
-            AudioDevice device;
-            device.index = static_cast<int>(devices.size());
-            device.id = nameText;
-            device.name = desc && *desc ? desc : nameText;
-            auto newline = device.name.find('\n');
-            if (newline != std::string::npos)
-                device.name.resize(newline);
-            device.defaultRate = 48000;
-            device.isDefault = nameText == "default" || devices.empty();
-            devices.push_back(std::move(device));
-        }
         std::free(name);
-        std::free(desc);
         std::free(ioid);
+        if (nameText.empty() || ioText == "Input"
+            || isSkippedAudioDevice(nameText)) {
+            std::free(desc);
+            continue;
+        }
+        std::string description = desc && *desc ? desc : nameText;
+        std::free(desc);
+        const auto newline = description.find('\n');
+        if (newline != std::string::npos)
+            description.resize(newline);
+        // hw/plughw/front/sysdefault/dmix/hdmi variants describe the same
+        // physical device; keep only the first entry per description.
+        bool duplicate = false;
+        for (const auto& existing : seenDescriptions) {
+            if (existing == description) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+        seenDescriptions.push_back(description);
+        AudioDevice device;
+        device.id = nameText;
+        device.name = std::move(description);
+        device.defaultRate = 48000;
+        device.isDefault = nameText == "default";
+        if (device.isDefault)
+            systemDefault.push_back(std::move(device));
+        else
+            outputs.push_back(std::move(device));
     }
     snd_device_name_free_hint(hints);
+    // The system default goes first so --audio 0 (the default) selects a
+    // device that actually produces sound.
+    std::vector<AudioDevice> devices;
+    devices.insert(devices.end(), systemDefault.begin(),
+                   systemDefault.end());
+    devices.insert(devices.end(), outputs.begin(), outputs.end());
+    for (std::size_t i = 0; i < devices.size(); ++i)
+        devices[i].index = static_cast<int>(i);
     return devices;
 }
 

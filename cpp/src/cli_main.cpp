@@ -300,6 +300,7 @@ int runRealtime(const Options& options, SynthHost& synth,
     std::int16_t block[kSamplesPerBlock] {};
     const auto start = std::chrono::steady_clock::now();
     bool sysexWarned = false;
+    long long midiMessages = 0;
     long long blockIndex = 0;
     try {
         for (;;) {
@@ -328,6 +329,7 @@ int runRealtime(const Options& options, SynthHost& synth,
             } else if (midiInput) {
                 std::vector<MidiInputMessage> messages;
                 midiInput->drain(messages);
+                midiMessages += static_cast<long long>(messages.size());
                 for (const auto& message : messages) {
                     bool handled = true;
                     if (message.isSysex)
@@ -385,6 +387,8 @@ int runRealtime(const Options& options, SynthHost& synth,
     }
     if (g_interrupted)
         std::cerr << "\nStopped." << std::endl;
+    if (midiInput != nullptr)
+        std::cerr << "MIDI messages received: " << midiMessages << std::endl;
     wavLogger.stop();
     return 0;
 }
