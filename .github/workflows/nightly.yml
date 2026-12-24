@@ -501,44 +501,47 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
-  macos:
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Build macOS CLI and Catch2 tests
-        run: |
-          set -euo pipefail
-          cmake -S . -B build-macos -DCMAKE_BUILD_TYPE=Release \
-            -DECWSYNTH_BUILD_TESTS=ON
-          cmake --build build-macos --parallel
-          file build-macos/bin/ecwsynth
-          test -e build-macos/bin/ECWSynth.clap
-          ./build-macos/bin/ecwsynth --help >/dev/null
-          ctest --test-dir build-macos --output-on-failure
-
-      - name: Package macOS archive
-        run: |
-          set -euo pipefail
-          stage="stage/ECWSynth-macos"
-          mkdir -p "$stage/driver" dist
-          cp build-macos/bin/ecwsynth "$stage/"
-          cp -R build-macos/bin/ECWSynth.clap "$stage/"
-          test -f config.ini
-          test -f driver/PLACE_FILES_HERE.md
-          cp config.ini "$stage/"
-          cp driver/PLACE_FILES_HERE.md "$stage/driver/"
-          tar -C stage -czf dist/ECWSynth-macos.tar.gz ECWSynth-macos
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ECWSynth-macos
-          path: dist/ECWSynth-macos.tar.gz
-          if-no-files-found: error
-          retention-days: 2
+  # macOS build disabled: macos-latest runner availability is unreliable and
+  # frequently fails the nightly release. Re-enable by uncommenting the job
+  # and adding `macos` back to the release job's `needs` list.
+  # macos:
+  #   runs-on: macos-latest
+  #   timeout-minutes: 30
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #       with:
+  #         submodules: recursive
+  #
+  #     - name: Build macOS CLI and Catch2 tests
+  #       run: |
+  #         set -euo pipefail
+  #         cmake -S . -B build-macos -DCMAKE_BUILD_TYPE=Release \
+  #           -DECWSYNTH_BUILD_TESTS=ON
+  #         cmake --build build-macos --parallel
+  #         file build-macos/bin/ecwsynth
+  #         test -e build-macos/bin/ECWSynth.clap
+  #         ./build-macos/bin/ecwsynth --help >/dev/null
+  #         ctest --test-dir build-macos --output-on-failure
+  #
+  #     - name: Package macOS archive
+  #       run: |
+  #         set -euo pipefail
+  #         stage="stage/ECWSynth-macos"
+  #         mkdir -p "$stage/driver" dist
+  #         cp build-macos/bin/ecwsynth "$stage/"
+  #         cp -R build-macos/bin/ECWSynth.clap "$stage/"
+  #         test -f config.ini
+  #         test -f driver/PLACE_FILES_HERE.md
+  #         cp config.ini "$stage/"
+  #         cp driver/PLACE_FILES_HERE.md "$stage/driver/"
+  #         tar -C stage -czf dist/ECWSynth-macos.tar.gz ECWSynth-macos
+  #
+  #     - uses: actions/upload-artifact@v4
+  #       with:
+  #         name: ECWSynth-macos
+  #         path: dist/ECWSynth-macos.tar.gz
+  #         if-no-files-found: error
+  #         retention-days: 2
 
   release:
     if: github.ref == 'refs/heads/master'
@@ -550,7 +553,7 @@ jobs:
       - linux-x86
       - linux-arm64
       - linux-armhf
-      - macos
+      # - macos
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -585,7 +588,6 @@ jobs:
           - \`ECWSynth-linux-x64.tar.gz\` — 64-bit Linux CLI, CLAP plugin, and 32-bit worker under \`driver/\` (x86 hosts; Wine required for mapped drivers)
           - \`ECWSynth-linux-arm64.tar.gz\` — ARM64 Linux CLI and CLAP plugin (compiled engine; no worker)
           - \`ECWSynth-linux-armhf.tar.gz\` — ARMHF Linux CLI and CLAP plugin (compiled engine; no worker)
-          - \`ECWSynth-macos.tar.gz\` — macOS CLI and CLAP bundle (compiled engine; no worker)
           - \`SHA256SUMS\` — SHA-256 checksums
 
           Every archive includes the sample default \`config.ini\`, \`driver/PLACE_FILES_HERE.md\`, and the CLAP plugin (\`ECWSynth.clap\`; a \`.clap\` bundle on macOS); place the ECW bank and optional Creative driver files under \`driver/\`. \`driver/ecwsynth-worker.exe\` is included only in the 64-bit x86 Windows and 64-bit x86 Linux archives (Linux requires Wine). 32-bit Windows/Linux, ARM, and macOS archives use the compiled CTAUD9X engine directly and do not include the worker.
