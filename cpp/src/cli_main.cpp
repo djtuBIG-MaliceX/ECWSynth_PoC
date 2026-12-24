@@ -298,7 +298,12 @@ int runRealtime(const Options& options, SynthHost& synth,
 
     ConsoleKeys keys;
     std::int16_t block[kSamplesPerBlock] {};
-    const auto start = std::chrono::steady_clock::now();
+    const auto blockDuration =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(
+                static_cast<double>(kFramesPerBlock) / kSampleRate));
+    const auto maxLag = blockDuration * 2;
+    auto scheduleBase = std::chrono::steady_clock::now();
     bool sysexWarned = false;
     long long midiMessages = 0;
     long long blockIndex = 0;
@@ -369,14 +374,21 @@ int runRealtime(const Options& options, SynthHost& synth,
                 audioStream->write(outputSamples, outputSampleCount);
 
             if (audioStream != nullptr || liveMidi) {
-                const auto target = start
-                    + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                        std::chrono::duration<double>(
-                            static_cast<double>((blockIndex + 1) * kFramesPerBlock)
-                            / static_cast<double>(kSampleRate)));
                 const auto now = std::chrono::steady_clock::now();
-                if (target > now)
+                const auto target = scheduleBase
+                    + blockDuration * (blockIndex + 1);
+                if (now - target > maxLag) {
+                    // Fell behind schedule (scheduling stall, xrun recovery
+                    // or device pause). Do not render/write catch-up blocks
+                    // back-to-back; that leaves a permanent audio backlog and
+                    // permanently higher latency. Drop queued audio and
+                    // re-anchor pacing to now.
+                    if (audioStream != nullptr)
+                        audioStream->resync();
+                    scheduleBase += now - target;
+                } else if (target > now) {
                     std::this_thread::sleep_until(target);
+                }
             }
             ++blockIndex;
         }

@@ -25,6 +25,9 @@ public:
     virtual ~AudioStream() = default;
     virtual void write(const std::int16_t* interleavedSamples,
                        std::size_t sampleCount) = 0;
+    // Discard queued audio and restart output after a pacing stall so
+    // accumulated backlog does not raise latency permanently.
+    virtual void resync() {}
     virtual void close() = 0;
 };
 

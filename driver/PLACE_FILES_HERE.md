@@ -1,6 +1,8 @@
 # Place files in this directory
 
-You mainly only need the ECW files: at least one sound bank (for example `DEFAULT.ECW`, the 2 MB bank) is required. The Creative driver binaries are optional and only needed if you want to use the mapped native VxD/WDM engines or the original drivers under Unicorn; the default `decompiled` engine needs no driver image.
+You mainly only need the ECW files: at least one sound bank (for example `DEFAULT.ECW`, the 2 MB bank) is required.
+
+As of now, the Creative driver binaries are optional and only required if you want to use the mapped native VxD/WDM engines or the original drivers under Unicorn; the default `decompiled` engine needs no driver image.
 
 Put the files here:
 

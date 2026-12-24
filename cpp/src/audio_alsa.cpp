@@ -52,16 +52,34 @@ public:
     {
         if (pcm_ == nullptr || sampleCount == 0)
             return;
-        std::size_t frames = sampleCount / 2;
+        const std::size_t totalFrames = sampleCount / 2;
+        std::size_t frames = totalFrames;
         const std::int16_t* cursor = samples;
+        int resyncs = 0;
         while (frames > 0) {
             const snd_pcm_sframes_t written = snd_pcm_writei(
                 pcm_, cursor, frames);
             if (written >= 0) {
-                if (written == 0)
-                    break;
+                if (written == 0) {
+                    if (snd_pcm_wait(pcm_, 100) <= 0)
+                        break;
+                    continue;
+                }
                 cursor += written * 2;
                 frames -= static_cast<std::size_t>(written);
+                continue;
+            }
+            if (written == -EAGAIN) {
+                // Nonblocking write with a full device queue: audio has
+                // backed up ahead of the device (stall, underrun recovery or
+                // clock drift). Drop the queued backlog and write the whole
+                // block fresh so latency returns to the pacing target.
+                if (resyncs++ >= 2)
+                    break;
+                if (snd_pcm_drop(pcm_) < 0 || snd_pcm_prepare(pcm_) < 0)
+                    break;
+                cursor = samples;
+                frames = totalFrames;
                 continue;
             }
             if (written == -EPIPE) {
@@ -70,19 +88,29 @@ public:
                 continue;
             }
             if (written == -ESTRPIPE) {
-                while (snd_pcm_resume(pcm_) == -EAGAIN) {
+                int resumed = 0;
+                while ((resumed = snd_pcm_resume(pcm_)) == -EAGAIN) {
                     if (snd_pcm_wait(pcm_, 100) < 0)
                         break;
                 }
-                if (snd_pcm_prepare(pcm_) < 0)
+                if (resumed < 0 && snd_pcm_prepare(pcm_) < 0)
                     break;
-            } else if (snd_pcm_recover(pcm_, static_cast<int>(written), 1)
-                       != 0) {
+                continue;
+            }
+            if (snd_pcm_recover(pcm_, static_cast<int>(written), 1) != 0) {
                 // Unrecoverable error (device gone, bad stream state): stop
                 // writing instead of spinning forever on the same failure.
                 break;
             }
         }
+    }
+
+    void resync() override
+    {
+        if (pcm_ == nullptr)
+            return;
+        snd_pcm_drop(pcm_);
+        snd_pcm_prepare(pcm_);
     }
 
     void close() override
@@ -99,33 +127,56 @@ private:
     int sampleRate_ = 22050;
 };
 
-bool configureRate(snd_pcm_t* pcm, int rate, int& actual)
+bool configureRate(snd_pcm_t* pcm, int rate, int& actual, int prebufferMs)
 {
-    snd_pcm_hw_params_t* params = nullptr;
-    if (snd_pcm_hw_params_malloc(&params) < 0)
-        return false;
-    bool ok = false;
-    do {
-        if (snd_pcm_hw_params_any(pcm, params) < 0)
-            break;
-        if (snd_pcm_hw_params_set_access(
-                pcm, params, SND_PCM_ACCESS_RW_INTERLEAVED) < 0)
-            break;
-        if (snd_pcm_hw_params_set_format(pcm, params, SND_PCM_FORMAT_S16_LE) < 0)
-            break;
-        if (snd_pcm_hw_params_set_channels(pcm, params, 2) < 0)
-            break;
-        unsigned int chosen = static_cast<unsigned int>(rate);
-        int dir = 0;
-        if (snd_pcm_hw_params_set_rate_near(pcm, params, &chosen, &dir) < 0)
-            break;
-        if (snd_pcm_hw_params(pcm, params) < 0)
-            break;
-        actual = static_cast<int>(chosen);
-        ok = true;
-    } while (false);
-    snd_pcm_hw_params_free(params);
-    return ok;
+    auto apply = [&](bool constrainTiming) -> bool {
+        snd_pcm_hw_params_t* params = nullptr;
+        if (snd_pcm_hw_params_malloc(&params) < 0)
+            return false;
+        bool ok = false;
+        do {
+            if (snd_pcm_hw_params_any(pcm, params) < 0)
+                break;
+            if (snd_pcm_hw_params_set_access(
+                    pcm, params, SND_PCM_ACCESS_RW_INTERLEAVED) < 0)
+                break;
+            if (snd_pcm_hw_params_set_format(
+                    pcm, params, SND_PCM_FORMAT_S16_LE) < 0)
+                break;
+            if (snd_pcm_hw_params_set_channels(pcm, params, 2) < 0)
+                break;
+            unsigned int chosen = static_cast<unsigned int>(rate);
+            int dir = 0;
+            if (snd_pcm_hw_params_set_rate_near(pcm, params, &chosen, &dir) < 0)
+                break;
+            if (constrainTiming) {
+                // Keep the device buffer and period small: PulseAudio's ALSA
+                // plugin otherwise picks a large buffer, so any queued backlog
+                // after a stall becomes seconds of permanent latency.
+                unsigned int periodUs = 10000;
+                int periodDir = 0;
+                if (snd_pcm_hw_params_set_period_time_near(
+                        pcm, params, &periodUs, &periodDir) < 0)
+                    break;
+                unsigned int bufferUs =
+                    static_cast<unsigned int>(std::max(prebufferMs, 30)) * 1000u;
+                int bufferDir = 0;
+                if (snd_pcm_hw_params_set_buffer_time_near(
+                        pcm, params, &bufferUs, &bufferDir) < 0)
+                    break;
+            }
+            if (snd_pcm_hw_params(pcm, params) < 0)
+                break;
+            actual = static_cast<int>(chosen);
+            ok = true;
+        } while (false);
+        snd_pcm_hw_params_free(params);
+        return ok;
+    };
+    if (apply(true))
+        return true;
+    snd_pcm_hw_free(pcm);
+    return apply(false);
 }
 
 } // namespace
@@ -240,7 +291,6 @@ std::unique_ptr<AudioStream> openAudioStream(
     const AudioDevice& device, std::optional<int> requestedRate,
     int& actualRate, std::string& error, int prebufferMs)
 {
-    (void)prebufferMs;
     snd_pcm_t* pcm = nullptr;
     const int openResult = snd_pcm_open(
         &pcm, device.id.c_str(), SND_PCM_STREAM_PLAYBACK, 0);
@@ -256,9 +306,12 @@ std::unique_ptr<AudioStream> openAudioStream(
         rates = { 22050, 48000, 44100, 96000 };
     for (int rate : rates) {
         int chosen = 0;
-        if (configureRate(pcm, rate, chosen) && chosen == rate) {
+        if (configureRate(pcm, rate, chosen, prebufferMs) && chosen == rate) {
             actualRate = rate;
             snd_pcm_prepare(pcm);
+            // Nonblocking writes let the stream detect a full device queue
+            // and drop the backlog instead of blocking and holding latency.
+            snd_pcm_nonblock(pcm, 1);
             return std::make_unique<AlsaAudioStream>(pcm, rate);
         }
         snd_pcm_hw_free(pcm);

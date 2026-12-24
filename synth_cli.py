@@ -1080,12 +1080,43 @@ def run_realtime(
             if resampler is not None and stream is not None:
                 out_block = resampler.process(block.astype(np.float32))
             if stream is not None:
-                stream.write(out_block)
+                try:
+                    stream.write(out_block)
+                except Exception as exc:
+                    # Output underflow/overflow or a transient device error:
+                    # flush the stream and retry this block once.
+                    print(
+                        f"Audio output glitch ({exc}); restarting stream.",
+                        file=sys.stderr,
+                    )
+                    try:
+                        stream.abort()
+                        stream.start()
+                        stream.write(out_block)
+                    except Exception as restart_exc:
+                        print(
+                            f"Audio output error: {restart_exc}",
+                            file=sys.stderr,
+                        )
+                        return 2
             if stream is not None or live_midi:
+                now = time.monotonic()
                 target = start + (i + 1) * 256 / SAMPLE_RATE
-                delay = target - time.monotonic()
-                if delay > 0:
-                    time.sleep(delay)
+                if now - target > 2 * 256 / SAMPLE_RATE:
+                    # Fell behind schedule (stall or device hiccup). Do not
+                    # dump catch-up blocks into the output queue; that raises
+                    # latency permanently. Flush and re-anchor pacing to now.
+                    if stream is not None:
+                        try:
+                            stream.abort()
+                            stream.start()
+                        except Exception:
+                            pass
+                    start += now - target
+                else:
+                    delay = target - now
+                    if delay > 0:
+                        time.sleep(delay)
             i += 1
     except KeyboardInterrupt:
         print("\nStopped.", file=sys.stderr)
