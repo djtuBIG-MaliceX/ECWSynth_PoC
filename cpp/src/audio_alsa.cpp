@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <optional>
 #include <stdexcept>
@@ -55,7 +56,6 @@ public:
         const std::size_t totalFrames = sampleCount / 2;
         std::size_t frames = totalFrames;
         const std::int16_t* cursor = samples;
-        int resyncs = 0;
         while (frames > 0) {
             const snd_pcm_sframes_t written = snd_pcm_writei(
                 pcm_, cursor, frames);
@@ -70,16 +70,14 @@ public:
                 continue;
             }
             if (written == -EAGAIN) {
-                // Nonblocking write with a full device queue: audio has
-                // backed up ahead of the device (stall, underrun recovery or
-                // clock drift). Drop the queued backlog and write the whole
-                // block fresh so latency returns to the pacing target.
-                if (resyncs++ >= 2)
-                    break;
-                if (snd_pcm_drop(pcm_) < 0 || snd_pcm_prepare(pcm_) < 0)
-                    break;
-                cursor = samples;
-                frames = totalFrames;
+                // The configured device queue is full. Wait for the device to
+                // consume it instead of dropping and replaying this block:
+                // queue length is already bounded by prebufferMs, so waiting
+                // gives backpressure without creating an audible discontinuity.
+                if (snd_pcm_wait(pcm_, 100) < 0) {
+                    if (snd_pcm_recover(pcm_, written, 1) != 0)
+                        break;
+                }
                 continue;
             }
             if (written == -EPIPE) {
@@ -129,6 +127,47 @@ private:
 
 bool configureRate(snd_pcm_t* pcm, int rate, int& actual, int prebufferMs)
 {
+    auto configureTiming = [&](snd_pcm_hw_params_t* params) -> bool {
+        snd_pcm_uframes_t bufferFrames = 0;
+        snd_pcm_uframes_t periodFrames = 1;
+        if (snd_pcm_hw_params_get_buffer_size(params, &bufferFrames) < 0
+            || snd_pcm_hw_params_get_period_size(params, &periodFrames, nullptr) < 0)
+            return false;
+
+        // Start playback only after the requested prefill is queued. Without
+        // this, ALSA defaults to start_threshold=1: the first 256-frame block
+        // starts a stream whose device/PulseAudio buffer is still empty, and
+        // each scheduler hiccup becomes an xrun until enough backlog forms.
+        const long long prebufferFrames =
+            (static_cast<long long>(rate) * std::max(0, prebufferMs) + 999)
+            / 1000;
+        const long long capacityFrames = bufferFrames > periodFrames
+            ? static_cast<long long>(bufferFrames - periodFrames) : 0;
+        const long long requestedThreshold = std::max<long long>(
+            prebufferFrames, periodFrames);
+        const snd_pcm_uframes_t startThreshold = static_cast<snd_pcm_uframes_t>(
+            std::min<long long>(requestedThreshold, capacityFrames));
+        snd_pcm_sw_params_t* swParams = nullptr;
+        if (snd_pcm_sw_params_malloc(&swParams) < 0)
+            return false;
+        bool ok = false;
+        do {
+            if (snd_pcm_sw_params_current(pcm, swParams) < 0)
+                break;
+            if (startThreshold > 0 && startThreshold <= capacityFrames
+                && snd_pcm_sw_params_set_start_threshold(
+                       pcm, swParams, startThreshold) < 0)
+                break;
+            if (snd_pcm_sw_params_set_avail_min(pcm, swParams, periodFrames) < 0)
+                break;
+            if (snd_pcm_sw_params(pcm, swParams) < 0)
+                break;
+            ok = true;
+        } while (false);
+        snd_pcm_sw_params_free(swParams);
+        return ok;
+    };
+
     auto apply = [&](bool constrainTiming) -> bool {
         snd_pcm_hw_params_t* params = nullptr;
         if (snd_pcm_hw_params_malloc(&params) < 0)
@@ -166,6 +205,8 @@ bool configureRate(snd_pcm_t* pcm, int rate, int& actual, int prebufferMs)
                     break;
             }
             if (snd_pcm_hw_params(pcm, params) < 0)
+                break;
+            if (!configureTiming(params))
                 break;
             actual = static_cast<int>(chosen);
             ok = true;
@@ -309,9 +350,6 @@ std::unique_ptr<AudioStream> openAudioStream(
         if (configureRate(pcm, rate, chosen, prebufferMs) && chosen == rate) {
             actualRate = rate;
             snd_pcm_prepare(pcm);
-            // Nonblocking writes let the stream detect a full device queue
-            // and drop the backlog instead of blocking and holding latency.
-            snd_pcm_nonblock(pcm, 1);
             return std::make_unique<AlsaAudioStream>(pcm, rate);
         }
         snd_pcm_hw_free(pcm);

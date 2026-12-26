@@ -27,6 +27,8 @@ set(ECW_NATIVE_COMMON_OPTIONS
     "$<$<CONFIG:MinSizeRel>:-Os>"
     "$<$<CONFIG:Debug>:-O2>"
     "$<$<CONFIG:Debug>:-fno-omit-frame-pointer>"
+    -march=i686
+    -mtune=generic
     -mstackrealign
 )
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)

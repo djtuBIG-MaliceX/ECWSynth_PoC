@@ -121,6 +121,62 @@ uv run synth_cli.py --driver decompiled --test-note --seconds 1 --no-audio --wav
 
 By default, `--midi` and `--audio` both use numeric index `0` into the currently available device lists. Run `--list-devices` to query the current 0-based MIDI input and stereo audio output lists. Name substrings are also accepted for convenience.
 
+### C++ CLI, VST2, and CLAP build
+
+Initialize the dependency submodules once (CLAP headers under `extern/clap`, plus Catch2 for tests):
+
+```bash
+git submodule update --init --recursive
+```
+
+On Windows, run the 32-bit commands from an **MSYS2 MinGW 32-bit** shell and the 64-bit commands from a **MinGW 64-bit** shell. The explicit `i686-w64-mingw32-*` / `x86_64-w64-mingw32-g++` compiler names also work with another MinGW-w64 distribution.
+
+```bash
+# 32-bit Windows: direct-linked CLI + VST2 DLL + CLAP plugin; also builds the
+# 32-bit worker used by Python and the 64-bit CLI. Add
+# -DECWSYNTH_BUILD_WORKER=OFF when only the direct 32-bit native build is needed.
+cmake -S . -B build-win32 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ \
+  -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc
+cmake --build build-win32 -j4
+
+# 64-bit Windows: CLI/VST2/CLAP. The CLI still needs the separately built
+# 32-bit worker executable at run time unless ECWSYNTH_BUILD_WORKER=OFF.
+cmake -S . -B build-win64 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++
+cmake --build build-win64 -j4
+
+# Linux (native x86_64 shown; add -m32 compiler/linker flags for i386).
+# The default worker-backed x86_64 CLI runs the 32-bit worker under Wine.
+cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
+cmake --build build-linux -j4
+
+# Linux/x86_64 without the worker: compile the CTAUD9X reconstruction directly.
+# This removes the Wine/worker requirement for decompiled native playback, but
+# mapped original CTAUD9X.VXD/CTAUD2K.SYS driver configurations are unavailable.
+cmake -S . -B build-linux-direct \
+  -DCMAKE_BUILD_TYPE=Release -DECWSYNTH_BUILD_WORKER=OFF
+cmake --build build-linux-direct -j4
+```
+
+`ECWSYNTH_BUILD_WORKER=OFF` omits the worker target on 32-bit Windows and selects the direct compiled CTAUD9X backend for x86_64 CLI/plugin builds. The worker lands at `native/bin/ecwsynth-worker.exe` when enabled; build it separately for the Python CLI or mapped VxD/WDM support without building every root target:
+
+```bash
+# MSYS2 MinGW 32-bit shell, or another i686 Windows cross environment
+cmake -S native -B build-worker -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
+cmake --build build-worker -j4
+
+# Debian/Ubuntu native Linux cross-compilation of the same 32-bit Windows worker
+cmake -S native -B build-worker \
+  -DCMAKE_SYSTEM_NAME=Windows \
+  -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ \
+  -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build-worker -j4
+```
+
+The resulting executable runs directly on Windows x86 and under Wine on 64-bit Linux. On Debian/Ubuntu, the cross-toolchain is usually `g++-mingw-w64-i686`.
+
 ## C++ CLI, VST2, and CLAP usage
 
 Build steps are in **Quick start** above.
@@ -233,6 +289,7 @@ Press `Ctrl+C` to stop a realtime session.
 | `--sysex HEX` | Transmit a SysEx message at startup (hex bytes including `F0`/`F7`; repeatable). GM System On/Off is translated to driver messages. |
 | `--audio SPEC` | Audio output device index (0-based) or name substring. Default: `0`. |
 | `--samplerate HZ` | Output sample rate. Default: 22,050 if supported, else a supported rate with linear resampling. |
+| `--prebuffer-ms MS` | Desired audio queue latency / startup prefill (0–2000 ms; default `100`). The Python CLI maps this to the PortAudio/sounddevice stream latency; the C++ ALSA backend uses it as the device start threshold. |
 | `--driver decompiled\|vxd\|wdm` | Synth engine: `decompiled` (default; compiled CTAUD9X reconstruction through the native worker; no driver image required), `vxd` (CTAUD9X.VXD; explicit `--vxd PATH` with the native worker selects the mapped original VxD loader, otherwise the compiled reconstruction), or `wdm` (`CTAUD2K.SYS`). With `--engine unicorn`, `vxd` boots the original `CTAUD9X.VXD`; `decompiled` rejects Unicorn. |
 | `--engine auto\|unicorn\|native` | Execution backend: `auto` (default) uses `native/bin/ecwsynth-worker.exe` when available and otherwise Unicorn; `unicorn` forces emulation; `native` requires the native worker. For `--driver decompiled`, `auto` requires the native worker and never falls back to Unicorn. |
 | `--vxd PATH` | Path to `CTAUD9X.VXD`. With `--driver vxd` and the native worker it activates the mapped native VxD loader; Unicorn uses it for emulation (defaulting to `driver\CTAUD9X.VXD` when omitted). Ignored (no-op) by `--driver decompiled` and WDM. |
@@ -449,7 +506,7 @@ Other SysEx messages are accepted by the input layers and passed to `send_sysex(
 
 The root `CMakeLists.txt` builds the C++ CLI, Windows VST2 DLL, and multiplatform CLAP plugin. On Windows these commands use the **MSYS2 MinGW-w64** toolchains: run the 32-bit build from the **MSYS2 MinGW 32-bit** shell (`mingw32\bin` on `PATH`) and the 64-bit build from the **MSYS2 MinGW 64-bit** shell (`mingw64\bin` on `PATH`). The explicit `i686-w64-mingw32-*` / `x86_64-w64-mingw32-*` compiler names also work with another MinGW-w64 distribution or cross-toolchain. `MinGW Makefiles` selects `mingw32-make`; no MSYS runtime is linked into the output.
 
-Release builds (`-DCMAKE_BUILD_TYPE=Release`) use `-O3`, LTO when the toolchain supports it, function/data section garbage collection, and stripped outputs to balance playback speed with smaller binaries. Disable LTO with `-DECWSYNTH_ENABLE_LTO=OFF` for toolchains that cannot link LTO objects.
+Release builds (`-DCMAKE_BUILD_TYPE=Release`) use `-O3`, LTO when the toolchain supports it, function/data section garbage collection, and stripped outputs to balance playback speed with smaller binaries. x86 CI/release builds are pinned to the oldest ISA supported by the target (`-march=x86-64` for 64-bit x86 and `-march=i686 -mtune=generic` for 32-bit x86) so a new runner distribution cannot make the binaries require newer CPU instructions. Disable LTO with `-DECWSYNTH_ENABLE_LTO=OFF` for toolchains that cannot link LTO objects. Pass `-DECWSYNTH_BUILD_WORKER=OFF` to omit the 32-bit Windows worker target and use the direct compiled CTAUD9X backend on x86_64 when mapped original-driver support is not needed.
 
 Initialize the dependency submodules first (CLAP headers under `extern/clap`, plus Catch2 for tests):
 
@@ -457,11 +514,18 @@ Initialize the dependency submodules first (CLAP headers under `extern/clap`, pl
 git submodule update --init --recursive
 ```
 
-Recommended 32-bit Windows build (also builds the native worker for Python):
+Recommended 32-bit Windows build (also builds the native worker for Python; pass `-DECWSYNTH_BUILD_WORKER=OFF` to omit it):
 
 ```bash
 # 32-bit Windows: direct-linked CLI + 32-bit VST2 DLL + CLAP plugin + native worker
 cmake -S . -B build-win32 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ \
+  -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc
+cmake --build build-win32 -j4
+
+# Direct-linked 32-bit targets only; no native/bin/ecwsynth-worker.exe
+cmake -S . -B build-win32 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
+  -DECWSYNTH_BUILD_WORKER=OFF \
   -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ \
   -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc
 cmake --build build-win32 -j4

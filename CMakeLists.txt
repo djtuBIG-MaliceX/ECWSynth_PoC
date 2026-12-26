@@ -14,13 +14,19 @@ endif()
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     set(ECW_IS_X86 ON)
 endif()
+option(ECWSYNTH_ENABLE_LTO "Enable interprocedural optimization for Release builds when supported" ON)
+option(ECWSYNTH_BUILD_WORKER
+    "Build/use the 32-bit native worker on x86 targets (OFF selects direct compiled CTAUD9X)" ON)
+
 set(ECW_COMPILED_DIRECT OFF)
 if(ECW_SYSTEM_PROCESSOR_LOWER MATCHES "^(arm|arm64|aarch64|armv)")
     set(ECW_COMPILED_DIRECT ON)
 elseif(APPLE OR (NOT WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4))
     set(ECW_COMPILED_DIRECT ON)
 endif()
-option(ECWSYNTH_ENABLE_LTO "Enable interprocedural optimization for Release builds when supported" ON)
+if(ECW_IS_X86 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT ECWSYNTH_BUILD_WORKER)
+    set(ECW_COMPILED_DIRECT ON)
+endif()
 if(ECWSYNTH_ENABLE_LTO)
     include(CheckIPOSupported)
     check_ipo_supported(RESULT ECW_IPO_SUPPORTED OUTPUT ECW_IPO_OUTPUT LANGUAGES CXX)
@@ -47,6 +53,18 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     list(APPEND ECW_OPTIMIZATION_OPTIONS -ffunction-sections -fdata-sections)
+endif()
+if(ECW_IS_X86)
+    # Keep CI/release binaries on the oldest x86 ISA supported by these targets:
+    # x86-64 for 64-bit builds and i686 for 32-bit Windows/Linux. Toolchains or
+    # distributions whose default is newer (for example x86-64-v3) would otherwise
+    # produce binaries that fail on older CPUs with glibc's "CPU ISA level is lower
+    # than required" error.
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        list(APPEND ECW_OPTIMIZATION_OPTIONS -march=x86-64 -mtune=generic)
+    else()
+        list(APPEND ECW_OPTIMIZATION_OPTIONS -march=i686 -mtune=generic)
+    endif()
 endif()
 set(ECW_NATIVE_OPTIONS ${ECW_OPTIMIZATION_OPTIONS})
 if(ECW_IS_X86)
@@ -96,19 +114,23 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     endif()
     target_compile_options(ecw_synth_core PRIVATE ${ECW_NATIVE_OPTIONS})
 
-    add_executable(ecwsynth-worker native/src/worker_main.cpp)
-    target_link_libraries(ecwsynth-worker PRIVATE ecw_synth_core shell32)
-    target_compile_options(ecwsynth-worker PRIVATE ${ECW_NATIVE_OPTIONS})
-    target_link_options(ecwsynth-worker PRIVATE
-        -static -static-libgcc -static-libstdc++
-        -Wl,--stack,4194304
-        -Wl,--disable-dynamicbase,--image-base=0x400000
-    )
-    set_target_properties(ecwsynth-worker PROPERTIES
-        OUTPUT_NAME "ecwsynth-worker"
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/native/bin"
-    )
-    ecw_apply_release_link_options(ecwsynth-worker)
+    if(ECWSYNTH_BUILD_WORKER)
+        add_executable(ecwsynth-worker native/src/worker_main.cpp)
+        target_link_libraries(ecwsynth-worker PRIVATE ecw_synth_core shell32)
+        target_compile_options(ecwsynth-worker PRIVATE ${ECW_NATIVE_OPTIONS})
+        target_link_options(ecwsynth-worker PRIVATE
+            -static -static-libgcc -static-libstdc++
+            -Wl,--stack,4194304
+            -Wl,--disable-dynamicbase,--image-base=0x400000
+        )
+        set_target_properties(ecwsynth-worker PROPERTIES
+            OUTPUT_NAME "ecwsynth-worker"
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/native/bin"
+        )
+        ecw_apply_release_link_options(ecwsynth-worker)
+    else()
+        message(STATUS "Native worker excluded; 32-bit CLI/VST2/CLAP use the direct-linked engine")
+    endif()
 endif()
 
 add_library(ecw_compiled_core STATIC native/src/vxd_compiled.cpp)
@@ -268,7 +290,8 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/extern/clap/include/clap/entry.h")
 endif()
 
 set(ECW_CLAP_WORKER_BACKEND OFF)
-if(ECW_IS_X86 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT APPLE)
+if(ECW_IS_X86 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT APPLE
+   AND ECWSYNTH_BUILD_WORKER)
     set(ECW_CLAP_WORKER_BACKEND ON)
 endif()
 

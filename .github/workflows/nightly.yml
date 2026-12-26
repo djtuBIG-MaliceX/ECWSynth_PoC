@@ -127,6 +127,16 @@ jobs:
           test -f build-win64/bin/ecwsynth_tests.exe
           ./build-win64/bin/ecwsynth.exe --help >/dev/null
           ctest --test-dir build-win64 --output-on-failure
+          for artifact in build-win64/bin/ecwsynth.exe \
+            build-win64/bin/ECWSynth.dll \
+            build-win64/bin/ECWSynth.clap; do
+            isa=$(readelf -n "$artifact" \
+              | sed -n 's/.*x86 ISA needed: //p' | head -1)
+            if [ -n "$isa" ] && [ "$isa" != "x86-64-baseline" ]; then
+              echo "$artifact requires unexpected x86 ISA level: $isa" >&2
+              exit 1
+            fi
+          done
 
       - name: Package 64-bit Windows archive
         shell: pwsh
@@ -266,6 +276,15 @@ jobs:
           test -f build-linux-x64/bin/ECWSynth.clap
           ./build-linux-x64/bin/ecwsynth --help >/dev/null
           ctest --test-dir build-linux-x64 --output-on-failure
+          for artifact in build-linux-x64/bin/ecwsynth \
+            build-linux-x64/bin/ECWSynth.clap; do
+            isa=$(readelf -n "$artifact" \
+              | sed -n 's/.*x86 ISA needed: //p' | head -1)
+            if [ -n "$isa" ] && [ "$isa" != "x86-64-baseline" ]; then
+              echo "$artifact requires unexpected x86 ISA level: $isa" >&2
+              exit 1
+            fi
+          done
 
       - name: Package 64-bit Linux archive
         run: |

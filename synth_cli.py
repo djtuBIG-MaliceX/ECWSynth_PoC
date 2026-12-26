@@ -136,6 +136,17 @@ def select_audio_output(spec=0):
     )
 
 
+def pacing_clock() -> float:
+    """Clock used for audio pacing; CLOCK_BOOTTIME includes system suspend."""
+    bootTime = getattr(time, "CLOCK_BOOTTIME", None)
+    if bootTime is not None:
+        try:
+            return time.clock_gettime(bootTime)
+        except (AttributeError, OSError):
+            pass
+    return time.monotonic()
+
+
 def choose_output_rate(sd, device, requested: int | None) -> int:
     def works(rate):
         try:
@@ -607,6 +618,16 @@ Examples:
         help="Output sample rate; 22,050 is native, other rates use linear resampling (default: 22050 if supported, else fallback)",
     )
     audio.add_argument(
+        "--prebuffer-ms",
+        type=int,
+        default=100,
+        metavar="MS",
+        help=(
+            "Desired output queue latency in milliseconds; a larger buffer absorbs "
+            "startup/scheduler hiccups before playback begins (default: 100)"
+        ),
+    )
+    audio.add_argument(
         "--wav",
         default=None,
         metavar="PATH",
@@ -732,6 +753,8 @@ def main(argv=None):
             ap.error("--midi-file cannot be combined with --test-note")
     if args.no_audio and not args.wav and not args.midi_file:
         ap.error("--no-audio requires --wav or --midi-file")
+    if not 0 <= args.prebuffer_ms <= 2000:
+        ap.error("--prebuffer-ms must be 0..2000")
 
     ecw = args.ecw
 
@@ -1001,6 +1024,7 @@ def run_realtime(
 ):
     frames_target = int(round(seconds * SAMPLE_RATE)) if seconds and seconds > 0 else None
     hold_blocks = int(round(args.hold * SAMPLE_RATE / 256))
+    pacingTime = pacing_clock
     note_off_sent = False
     live_midi = midi_input is not None and not args.test_note
     key_source = key_source or poll_console_keys
@@ -1013,13 +1037,14 @@ def run_realtime(
         import sounddevice as sd
 
         try:
+            prebufferSeconds = args.prebuffer_ms / 1000.0
             stream = sd.OutputStream(
                 device=device,
                 samplerate=out_rate,
                 channels=2,
                 dtype="int16",
                 blocksize=0,
-                latency="low",
+                latency=prebufferSeconds if prebufferSeconds > 0 else "low",
             )
             stream.start()
         except Exception as exc:
@@ -1034,7 +1059,7 @@ def run_realtime(
                 wav_logger.close()
                 return 2
 
-    start = time.monotonic()
+    start = pacingTime()
     i = 0
     sysex_warned = False
     try:
@@ -1100,7 +1125,7 @@ def run_realtime(
                         )
                         return 2
             if stream is not None or live_midi:
-                now = time.monotonic()
+                now = pacingTime()
                 target = start + (i + 1) * 256 / SAMPLE_RATE
                 if now - target > 2 * 256 / SAMPLE_RATE:
                     # Fell behind schedule (stall or device hiccup). Do not

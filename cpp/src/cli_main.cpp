@@ -11,8 +11,10 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -41,6 +43,37 @@ void signalHandler(int)
 {
     g_interrupted = 1;
 }
+
+// CLOCK_MONOTONIC does not advance while a Linux system is suspended, so a
+// resume after lid-close looks like no time passed. CLOCK_BOOTTIME includes the
+// suspend interval and lets the realtime loop detect the stall, flush queued
+// audio, and re-anchor its schedule. Other platforms keep the steady clock.
+#if defined(__linux__) && defined(CLOCK_BOOTTIME)
+class PacingClock {
+public:
+    using duration = std::chrono::nanoseconds;
+    using rep = duration::rep;
+    using period = duration::period;
+    using time_point = std::chrono::time_point<PacingClock, duration>;
+
+    static constexpr bool is_steady = true;
+
+    static time_point now() noexcept
+    {
+        std::timespec ts {};
+        if (::clock_gettime(CLOCK_BOOTTIME, &ts) != 0
+            && ::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+            return time_point(duration {});
+        }
+        const auto nanos = static_cast<std::int64_t>(ts.tv_sec) * 1000000000LL
+            + static_cast<std::int64_t>(ts.tv_nsec);
+        return time_point(duration(nanos));
+    }
+};
+using AudioPacingClock = PacingClock;
+#else
+using AudioPacingClock = std::chrono::steady_clock;
+#endif
 
 #if defined(_WIN32)
 class HighResolutionTimer {
@@ -299,11 +332,11 @@ int runRealtime(const Options& options, SynthHost& synth,
     ConsoleKeys keys;
     std::int16_t block[kSamplesPerBlock] {};
     const auto blockDuration =
-        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration_cast<AudioPacingClock::duration>(
             std::chrono::duration<double>(
                 static_cast<double>(kFramesPerBlock) / kSampleRate));
     const auto maxLag = blockDuration * 2;
-    auto scheduleBase = std::chrono::steady_clock::now();
+    auto scheduleBase = AudioPacingClock::now();
     bool sysexWarned = false;
     long long midiMessages = 0;
     long long blockIndex = 0;
@@ -374,7 +407,7 @@ int runRealtime(const Options& options, SynthHost& synth,
                 audioStream->write(outputSamples, outputSampleCount);
 
             if (audioStream != nullptr || liveMidi) {
-                const auto now = std::chrono::steady_clock::now();
+                const auto now = AudioPacingClock::now();
                 const auto target = scheduleBase
                     + blockDuration * (blockIndex + 1);
                 if (now - target > maxLag) {
