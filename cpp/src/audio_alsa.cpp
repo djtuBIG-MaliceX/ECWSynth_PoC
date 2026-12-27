@@ -111,6 +111,44 @@ public:
         snd_pcm_prepare(pcm_);
     }
 
+    std::string timingInfo() const override
+    {
+        if (pcm_ == nullptr || sampleRate_ <= 0)
+            return {};
+        snd_pcm_hw_params_t* hw = nullptr;
+        if (snd_pcm_hw_params_malloc(&hw) < 0)
+            return {};
+        std::string out;
+        do {
+            if (snd_pcm_hw_params_current(pcm_, hw) < 0)
+                break;
+            snd_pcm_uframes_t bufferFrames = 0;
+            snd_pcm_uframes_t periodFrames = 0;
+            if (snd_pcm_hw_params_get_buffer_size(hw, &bufferFrames) < 0
+                || snd_pcm_hw_params_get_period_size(
+                       hw, &periodFrames, nullptr) < 0)
+                break;
+            const auto toMs = [&](snd_pcm_uframes_t frames) {
+                return static_cast<long long>(frames) * 1000 / sampleRate_;
+            };
+            out = "buffer " + std::to_string(toMs(bufferFrames))
+                + " ms, period " + std::to_string(toMs(periodFrames)) + " ms";
+            snd_pcm_sw_params_t* sw = nullptr;
+            if (snd_pcm_sw_params_malloc(&sw) < 0)
+                break;
+            snd_pcm_uframes_t startFrames = 0;
+            if (snd_pcm_sw_params_current(pcm_, sw) == 0
+                && snd_pcm_sw_params_get_start_threshold(sw, &startFrames) == 0
+                && startFrames > 0) {
+                out += ", starts after ~" + std::to_string(toMs(startFrames))
+                     + " ms of queued audio";
+            }
+            snd_pcm_sw_params_free(sw);
+        } while (false);
+        snd_pcm_hw_params_free(hw);
+        return out;
+    }
+
     void close() override
     {
         if (pcm_ != nullptr) {

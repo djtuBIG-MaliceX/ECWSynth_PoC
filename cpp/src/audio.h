@@ -28,12 +28,15 @@ public:
     // Discard queued audio and restart output after a pacing stall so
     // accumulated backlog does not raise latency permanently.
     virtual void resync() {}
+    // Human-readable negotiated device timing for startup diagnostics;
+    // empty when the backend does not report one.
+    virtual std::string timingInfo() const { return {}; }
     virtual void close() = 0;
 };
 
 std::unique_ptr<AudioStream> openAudioStream(
     const AudioDevice& device, std::optional<int> requestedRate,
-    int& actualRate, std::string& error, int prebufferMs = 100);
+    int& actualRate, std::string& error, int prebufferMs = 30);
 
 // Mirrors the Python LinearResampler used for non-22050 Hz device rates.
 class LinearResampler {

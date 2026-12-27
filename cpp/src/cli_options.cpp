@@ -249,7 +249,7 @@ void printHelp(const char* program)
         << "  --sysex HEX            Send SysEx at startup (repeatable; GM reset is translated)\n"
         << "  --audio INDEX|NAME     Audio output device index (0-based) or name substring (default: 0)\n"
         << "  --samplerate HZ        Output sample rate (default: 22050, else resample)\n"
-        << "  --prebuffer-ms MS      Audio queue prefill before playback (default: 100)\n"
+        << "  --prebuffer-ms MS      Audio queue prefill / latency budget (default: 30)\n"
         << "  --wav PATH             Write WAV during live run, or offline with --midi-file/--test-note\n"
         << "  --no-audio             Do not open an audio output device\n\n"
         << "Render / test options:\n"

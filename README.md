@@ -219,7 +219,7 @@ ecw=driver/DEFAULT.ECW
 midi_backend=auto
 midi=0
 audio=0
-prebuffer_ms=100
+prebuffer_ms=30
 
 # Software effects (also used as VST2 initial/default values)
 reverb=1
@@ -290,7 +290,7 @@ Press `Ctrl+C` to stop a realtime session.
 | `--sysex HEX` | Transmit a SysEx message at startup (hex bytes including `F0`/`F7`; repeatable). GM System On/Off is translated to driver messages. |
 | `--audio SPEC` | Audio output device index (0-based) or name substring. Default: `0`. |
 | `--samplerate HZ` | Output sample rate. Default: 22,050 if supported, else a supported rate with linear resampling. |
-| `--prebuffer-ms MS` | Desired audio queue latency / startup prefill (0–2000 ms; default `100`). The Python CLI maps this to the PortAudio/sounddevice stream latency; the C++ ALSA backend uses it as the device start threshold. |
+| `--prebuffer-ms MS` | Desired audio queue latency / startup prefill (0–2000 ms; default `30`). The Python CLI maps this to the PortAudio/sounddevice stream latency; the C++ ALSA backend sizes its device buffer and start threshold from it, so steady-state latency tracks this value. The C++ CLI prints the negotiated buffer/period/start threshold in its `Audio output:` startup line. |
 | `--driver decompiled\|vxd\|wdm` | Synth engine: `decompiled` (default; compiled CTAUD9X reconstruction through the native worker; no driver image required), `vxd` (CTAUD9X.VXD; explicit `--vxd PATH` with the native worker selects the mapped original VxD loader, otherwise the compiled reconstruction), or `wdm` (`CTAUD2K.SYS`). With `--engine unicorn`, `vxd` boots the original `CTAUD9X.VXD`; `decompiled` rejects Unicorn. |
 | `--engine auto\|unicorn\|native` | Execution backend: `auto` (default) uses `native/bin/ecwsynth-worker.exe` when available and otherwise Unicorn; `unicorn` forces emulation; `native` requires the native worker. For `--driver decompiled`, `auto` requires the native worker and never falls back to Unicorn. |
 | `--vxd PATH` | Path to `CTAUD9X.VXD`. With `--driver vxd` and the native worker it activates the mapped native VxD loader; Unicorn uses it for emulation (defaulting to `driver\CTAUD9X.VXD` when omitted). Ignored (no-op) by `--driver decompiled` and WDM. |

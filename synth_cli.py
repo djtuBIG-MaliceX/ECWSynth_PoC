@@ -620,11 +620,11 @@ Examples:
     audio.add_argument(
         "--prebuffer-ms",
         type=int,
-        default=100,
+        default=30,
         metavar="MS",
         help=(
             "Desired output queue latency in milliseconds; a larger buffer absorbs "
-            "startup/scheduler hiccups before playback begins (default: 100)"
+            "startup/scheduler hiccups before playback begins (default: 30)"
         ),
     )
     audio.add_argument(

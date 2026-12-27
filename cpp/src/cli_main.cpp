@@ -628,9 +628,14 @@ int runCli(int argc, char** argv)
         }
         std::cerr << "MIDI input (native): " << midiName << std::endl;
     }
-    if (audioStream)
+    if (audioStream) {
         std::cerr << "Audio output: " << audioName << " @ " << outputRate
-                  << " Hz" << std::endl;
+                  << " Hz";
+        const std::string timing = audioStream->timingInfo();
+        if (!timing.empty())
+            std::cerr << " (" << timing << ")";
+        std::cerr << std::endl;
+    }
     else if (options.wav)
         std::cerr << "Audio output: disabled/unavailable (WAV only)" << std::endl;
     if (options.test_note)
