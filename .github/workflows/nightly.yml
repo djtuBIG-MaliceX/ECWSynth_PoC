@@ -127,15 +127,18 @@ jobs:
           test -f build-win64/bin/ecwsynth_tests.exe
           ./build-win64/bin/ecwsynth.exe --help >/dev/null
           ctest --test-dir build-win64 --output-on-failure
+          # PE/COFF carries no x86-64 ISA property note, so the ELF readelf check does
+          # not apply here; CMake's -march=x86-64 is what keeps MinGW on the baseline.
+          # Assert the artifacts are 64-bit PE images instead.
           for artifact in build-win64/bin/ecwsynth.exe \
             build-win64/bin/ECWSynth.dll \
             build-win64/bin/ECWSynth.clap; do
-            isa=$(readelf -n "$artifact" \
-              | sed -n 's/.*x86 ISA needed: //p' | head -1)
-            if [ -n "$isa" ] && [ "$isa" != "x86-64-baseline" ]; then
-              echo "$artifact requires unexpected x86 ISA level: $isa" >&2
-              exit 1
-            fi
+            format=$(objdump -f "$artifact" | sed -n 's/.*file format \([^ ]*\).*/\1/p' | head -1)
+            echo "$artifact: $format"
+            case "$format" in
+              pei-x86-64) ;;
+              *) echo "$artifact is not a 64-bit PE image (format: $format)" >&2; exit 1 ;;
+            esac
           done
 
       - name: Package 64-bit Windows archive
@@ -258,6 +261,43 @@ jobs:
           name: ecwsynth-worker
           path: worker
 
+      - name: Use the baseline amd64 apt architecture variant
+        run: |
+          set -euo pipefail
+          # Ubuntu 26.04 cloud images enable the amd64v3 APT architecture variant, so apt
+          # installs x86-64-v3 glibc startup files (crt1.o/Scrt1.o/crti.o mark
+          # GNU_PROPERTY_X86_ISA_1_NEEDED = baseline,v2,v3). The linker merges that note
+          # into every binary, and glibc then refuses to load it on an older CPU with
+          # "CPU ISA level is lower than required" - exactly what CMake's -march=x86-64
+          # is meant to prevent. Prefer the plain amd64 builds of all packages instead.
+          variants=$(apt-config dump APT::Architecture-Variants \
+            | sed -n 's/^APT::Architecture-Variants[^"]*"\([^"]*\)".*/\1/p' | paste -sd' ')
+          echo "apt architecture variants before override: ${variants:-none}"
+          [ -n "${variants:-}" ] || exit 0
+          echo 'APT::Architecture-Variants "";' \
+            | sudo tee /etc/apt/apt.conf.d/zz-baseline-variants >/dev/null
+          # Cached indexes name the variant packages, so refresh them for this build.
+          if ! sudo apt-get update --error-on=any; then
+            echo "::warning::apt-get update after clearing the architecture variant failed"
+          fi
+          # An ordinary install keeps already-installed variant packages.
+          sudo apt-get install -y --reinstall libc6-dev
+          # Same-version variant swaps can be a no-op for apt; force the baseline .deb.
+          crt=/usr/lib/x86_64-linux-gnu/Scrt1.o
+          isa=$(readelf -n "$crt" 2>/dev/null | sed -n 's/.*x86 ISA needed: //p' | head -1)
+          case "$(printf '%s' "$isa" | tr -d ' ,')" in
+            ''|x86-64-baseline) echo "$crt: ${isa:-no x86 ISA note}"; exit 0 ;;
+          esac
+          echo "startup files still require: $isa; installing the baseline libc6-dev deb"
+          tmp=$(mktemp -d)
+          ( cd "$tmp" && apt-get download libc6-dev && sudo dpkg -i --reinstall ./*.deb )
+          isa=$(readelf -n "$crt" 2>/dev/null | sed -n 's/.*x86 ISA needed: //p' | head -1)
+          echo "$crt: ${isa:-no x86 ISA note}"
+          case "$(printf '%s' "$isa" | tr -d ' ,')" in
+            ''|x86-64-baseline) ;;
+            *) echo "$crt still requires a newer x86-64 ISA level: $isa" >&2; exit 1 ;;
+          esac
+
       - name: Install build dependencies
         run: |
           if [ "${{ steps.apt-cache.outputs.cache-hit }}" != "true" ]; then
@@ -269,6 +309,17 @@ jobs:
       - name: Build 64-bit Linux CLI and Catch2 tests
         run: |
           set -euo pipefail
+          # Fail fast, before compiling, when the linked glibc startup files demand a
+          # newer ISA level than x86-64 baseline (see the apt variant step above).
+          for obj in "$(gcc -print-file-name=Scrt1.o)" "$(gcc -print-file-name=crti.o)"; do
+            note=$(readelf -n "$obj" 2>/dev/null \
+              | sed -n 's/.*\(x86 ISA needed: .*\)/\1/p' | head -1)
+            echo "$obj: ${note:-no x86 ISA note}"
+            case "$(printf '%s' "${note#x86 ISA needed: }" | tr -d ' ,')" in
+              ''|x86-64-baseline) ;;
+              *) echo "$obj requires a newer x86-64 ISA level: $note" >&2; exit 1 ;;
+            esac
+          done
           cmake -S . -B build-linux-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DECWSYNTH_BUILD_TESTS=ON
           cmake --build build-linux-x64 --parallel
@@ -276,14 +327,17 @@ jobs:
           test -f build-linux-x64/bin/ECWSynth.clap
           ./build-linux-x64/bin/ecwsynth --help >/dev/null
           ctest --test-dir build-linux-x64 --output-on-failure
+          # readelf prints every level the merged note marks as needed, so accept only a
+          # bare baseline entry (or no note at all); any x86-64-vN token means glibc will
+          # refuse the shipped binary on an older CPU.
           for artifact in build-linux-x64/bin/ecwsynth \
             build-linux-x64/bin/ECWSynth.clap; do
             isa=$(readelf -n "$artifact" \
               | sed -n 's/.*x86 ISA needed: //p' | head -1)
-            if [ -n "$isa" ] && [ "$isa" != "x86-64-baseline" ]; then
-              echo "$artifact requires unexpected x86 ISA level: $isa" >&2
-              exit 1
-            fi
+            case "$(printf '%s' "$isa" | tr -d ' ,')" in
+              ''|x86-64-baseline) ;;
+              *) echo "$artifact requires unexpected x86 ISA level(s): $isa" >&2; exit 1 ;;
+            esac
           done
 
       - name: Package 64-bit Linux archive

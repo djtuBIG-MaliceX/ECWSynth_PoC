@@ -512,6 +512,20 @@ A successful live capture has nonzero PCM starting after the note-on and decayin
 - **New VxD/WDM versions**: hardcoded addresses and field offsets are specific to the source driver `CTAUD9X.VXD` and `CTAUD2K.SYS`. For other driver variants, re-run the Ghidra/Unicorn landmarks and update boot addresses; don't assume compatibility.
 - **Reusable C++ core / VST2**: `native/src/ecw_synth.h` is the integration point for the 32-bit VST2 plugin and future formats; the 64-bit Windows VST2 DLL uses `ecw::CompiledVxdSynth` directly by default and `ecwcli::SynthBackend` over the 32-bit worker only for explicitly mapped VxD/WDM configurations. Keep `Synth::Impl` free of the stdio worker protocol. `native/src/synth_core.cpp` assumes a 32-bit Windows host and supports multiple simultaneous `Synth` objects per process (no fixed cap): compiled VxD instances keep independent state in `CompiledVxdSynth`, while mapped WDM instances use per-instance relocated image/arena mappings and a global execution mutex. Keep `gActive` set through `ActiveGuard` around every mapped driver entry that can call fake COM/VxD/import handlers; keep the first-instance canonical preferred bases (`0x30000000`/`0x40000000`) for single-instance WDM parity, with arbitrary `VirtualAlloc` fallback/other instances.
 - **C++ CLI backend rules**: 32-bit Windows CLI/VST links `ecw_synth_core` directly (`ECW_DIRECT_NATIVE`); 64-bit x86 CLI links `ecw_compiled_core` and runs the compiled CTAUD9X engine in-process for `--driver decompiled`, using the 32-bit worker process only for explicitly mapped VxD/WDM and failing (not falling back to Unicorn) when the worker/Wine is unavailable for those. Keep C++ CLI WAV output byte-identical to Python native for test-note, MIDI-file, effects, and 8 MB bank cases.
+- **Nightly x86-64 ISA gate**: `.github/workflows/nightly.yml` rejects the Linux x86-64
+  artifacts when their `.note.gnu.property` marks any `x86-64-vN` level as needed.
+  `-march=x86-64` alone is not enough on the Ubuntu 26.04 runner: its default
+  `APT::Architecture-Variants "amd64v3"` installs the x86-64-v3 `libc6-dev`, whose
+  `crt1.o`/`Scrt1.o`/`crti.o` mark `GNU_PROPERTY_X86_ISA_1_NEEDED = baseline, v2, v3`, and
+  the linker merges that note into every binary; glibc's `dl_isa_level_check` then aborts on
+  an older CPU with "CPU ISA level is lower than required" (verified locally: `ld -r` against
+  the archive's `_amd64v3.deb` startup files yields the v2/v3 list, `_amd64.deb` stays
+  baseline). The linux-x64 job clears the variant through `/etc/apt/apt.conf.d/zz-baseline-variants`,
+  reinstalls baseline `libc6-dev` (same version, so a plain install keeps the variant files),
+  and checks `gcc -print-file-name=Scrt1.o` before compiling. readelf prints the merged note as
+  a comma-separated level list, so match tokens instead of comparing whole strings. PE/COFF has
+  no ISA property note at all, so the windows-x64 job asserts `objdump -f` reports
+  `pei-x86-64` rather than running readelf on `.exe`/`.dll`/`.clap`.
 - **RtMidi import failures**: on Python versions without a `python-rtmidi` wheel, installation builds from source. A missing compiler/headers leaves `rtmidi` unimportable; `midiio.rtmidi_import_error()` and `--list-devices` report the actual error. Keep that diagnostic; don't hide import errors behind a generic "no backend" message.
 - **Stub failures**: add temporary logging in `on_stub` for `(typ, off, args, retaddr)` and `on_intr` for `(vxd, svc, args)`; remove temporary logs before committing. Native equivalents: log in `dispatchStub`/`dispatchIntr` in `native/src/synth_core.cpp`; keep COM stack cleanup exact (`retWith(...)`). Check stack cleanup first when control-flow goes bad.
 - **Do not change driver file contents or ECW bank data.** The POC reads the source driver `driver/` files read-only into emulated memory.
