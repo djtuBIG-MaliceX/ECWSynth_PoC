@@ -10,9 +10,14 @@
 
 #if defined(ECW_DIRECT_NATIVE)
 #include "ecw_synth.h"
-#elif defined(ECW_COMPILED_DIRECT)
+#else
+// The compiled CTAUD9X reconstruction backs ECW_COMPILED_DIRECT builds and the
+// in-process default engine of worker (64-bit x86) builds.
 #include "vxd_compiled.h"
-#elif defined(_WIN32)
+#endif
+
+#if !defined(ECW_DIRECT_NATIVE) && !defined(ECW_COMPILED_DIRECT)
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -24,6 +29,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 #endif
 
 namespace ecwcli {
@@ -96,7 +102,7 @@ private:
     std::unique_ptr<ecw::Synth> synth_;
 };
 
-#elif defined(ECW_COMPILED_DIRECT)
+#else
 
 class CompiledDirectSynth final : public SynthBackend {
 public:
@@ -143,7 +149,7 @@ private:
     ecw::CompiledVxdSynth synth_;
 };
 
-#else
+#if !defined(ECW_COMPILED_DIRECT)
 
 class WorkerProcess {
 public:
@@ -158,7 +164,10 @@ public:
         if (!worker) {
             throw std::runtime_error(
                 "32-bit native engine worker (ecwsynth-worker.exe) not found; "
-                "this build requires the native worker and has no Unicorn fallback");
+                "it is required only for the original driver images (--driver "
+                "wdm, or --driver vxd with an explicit --vxd PATH); build it "
+                "from native/ or point ECWSYNTH_NATIVE_WORKER at an existing "
+                "ecwsynth-worker.exe");
         }
         const std::string kindText = kindName(kind);
         const std::string modeText = modeName(mode);
@@ -172,8 +181,9 @@ public:
         const auto wine64 = wine ? std::nullopt : findExecutableInPath("wine64");
         if (!wine && !wine64) {
             throw std::runtime_error(
-                "Wine (wine or wine64) not found; a 64-bit/POSIX build runs the "
-                "32-bit native engine worker through Wine and has no fallback");
+                "Wine (wine or wine64) not found; the 32-bit worker that runs "
+                "the original driver images (--driver wdm, or --driver vxd with "
+                "an explicit --vxd PATH) needs Wine on this platform");
         }
         std::vector<std::string> argv;
         argv.push_back(wine ? *wine : *wine64);
@@ -612,7 +622,9 @@ private:
     std::unique_ptr<WorkerProcess> process_;
 };
 
-#endif
+#endif // !ECW_COMPILED_DIRECT
+
+#endif // ECW_DIRECT_NATIVE
 
 } // namespace
 
@@ -629,17 +641,33 @@ std::unique_ptr<SynthBackend> createSynthBackend(
     (void)workerPath;
     return std::make_unique<CompiledDirectSynth>(kind, mode, driverPath, ecwPath);
 #else
+    // Worker (64-bit x86) builds link the compiled CTAUD9X core in-process,
+    // so the default decompiled engine needs neither the 32-bit worker nor
+    // Wine. The worker is used only when an original driver image was
+    // explicitly requested (mapped VxD or WDM).
+    if (kind == DriverKind::vxd && mode == EngineMode::decompiled) {
+        return std::make_unique<CompiledDirectSynth>(kind, mode, driverPath, ecwPath);
+    }
     return std::make_unique<WorkerSynth>(
         kind, mode, driverPath, ecwPath, workerPath);
 #endif
 }
 
-bool directNativeBackendAvailable()
+const char* plannedEngineLabel(DriverKind kind, EngineMode mode)
 {
-#if defined(ECW_DIRECT_NATIVE) || defined(ECW_COMPILED_DIRECT)
-    return true;
+#if defined(ECW_DIRECT_NATIVE)
+    (void)kind;
+    (void)mode;
+    return "native direct";
+#elif defined(ECW_COMPILED_DIRECT)
+    (void)kind;
+    (void)mode;
+    return "native compiled";
 #else
-    return false;
+    if (kind == DriverKind::vxd && mode == EngineMode::decompiled) {
+        return "native compiled";
+    }
+    return "native worker";
 #endif
 }
 

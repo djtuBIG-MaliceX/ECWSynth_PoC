@@ -7,7 +7,7 @@ ECWSynth is a cross-platform host for the Creative S/W Synth / Ensoniq AudioPCI 
 Front-ends provided:
 
 - **Python CLI** (`synth_cli.py`) — Unicorn or native-worker backend; the default `--driver decompiled` mode uses the compiled CTAUD9X reconstruction through the worker.
-- **C++ CLI** (`ecwsynth`) — native C++ port. 32-bit Windows (direct native core), Linux x86, macOS, and ARM Windows/Linux builds compile the CTAUD9X reconstruction directly; 64-bit x86 Windows/Linux builds use the 32-bit worker process. Supports live MIDI/audio and offline WAV/MIDI-file rendering.
+- **C++ CLI** (`ecwsynth`) — native C++ port. Every build compiles the CTAUD9X reconstruction directly; 32-bit Windows links it as a direct native core, and 64-bit x86 Windows/Linux builds run it in-process by default, using the 32-bit worker process only for explicitly mapped VxD/WDM driver selections. Supports live MIDI/audio and offline WAV/MIDI-file rendering.
 - **VST2 instrument** (`ECWSynth.dll`) — Windows VST 2.4 DLL for x86 32/64-bit and ARM64 hosts. All compile the decompiled CTAUD9X reconstruction directly; 64-bit x86 uses the 32-bit worker process only when config explicitly selects mapped VxD or WDM. ARM builds always use the compiled engine and cannot load the original driver files.
 - **CLAP plugin** (`ECWSynth.clap`) — multiplatform CLAP instrument for Windows (x86/x64/ARM64), Linux (x86/x64/ARM64/ARMHF), and macOS (`.clap` bundle). No GUI; exposes the same Reverb/Chorus/Spatial/Gain settings, note/MIDI input, GM-reset SysEx, and shared state format as the VST2 plugin. Default compiled-VxD playback works natively on every platform; x86_64 Windows/Linux use the worker only for explicitly mapped VxD/WDM configurations.
 
@@ -24,7 +24,7 @@ For the Python CLI, `--driver decompiled` is the default and selects the compile
   - `sounddevice` — PortAudio output on Windows, Linux, and macOS
   - `mido` — Standard MIDI File parsing for `--midi-file`
   - `python-rtmidi` — live MIDI input
-- Native engine worker: `ecwsynth-worker.exe`, a 32-bit Windows console executable built from `native/` (source builds place it at `native/bin/ecwsynth-worker.exe`; release archives place it at `driver/ecwsynth-worker.exe`). For the Python CLI it is required for the default `--driver decompiled` path, native WDM, and the explicit mapped native VxD path; `--driver vxd --engine unicorn` remains available for Python Unicorn reference rendering. The 64-bit x86 Windows/Linux C++ CLI uses it for synthesis, and the 64-bit x86 VST2/CLAP plugins use it only for explicitly mapped VxD/WDM configurations. On Windows it runs directly; on 64-bit x86 Linux it runs under Wine (`wine`/`wine64`). 32-bit Windows/Linux, macOS, and ARM builds use the compiled CTAUD9X engine directly and need no worker. See the Python CLI quick start for a worker-only build, or the C++ section for a full 32-bit build that also produces it; set `ECWSYNTH_NATIVE_WORKER` to an alternate binary path if needed.
+- Native engine worker: `ecwsynth-worker.exe`, a 32-bit Windows console executable built from `native/` (source builds place it at `native/bin/ecwsynth-worker.exe`; release archives place it at `driver/ecwsynth-worker.exe`). For the Python CLI it is required for the default `--driver decompiled` path, native WDM, and the explicit mapped native VxD path; `--driver vxd --engine unicorn` remains available for Python Unicorn reference rendering. The 64-bit x86 Windows/Linux C++ CLI and the VST2/CLAP plugins use it only for explicitly mapped VxD/WDM configurations. On Windows it runs directly; on 64-bit x86 Linux it runs under Wine (`wine`/`wine64`). 32-bit Windows/Linux, macOS, and ARM builds use the compiled CTAUD9X engine directly and need no worker. See the Python CLI quick start for a worker-only build, or the C++ section for a full 32-bit build that also produces it; set `ECWSYNTH_NATIVE_WORKER` to an alternate binary path if needed.
 - MSYS MinGW installed.
   - probably need `libwinpthread-1.dll` from that to run. Get it [here](https://packages.msys2.org/packages/mingw-w64-x86_64-libwinpthread) if you cbf installing.
 - Required files in `driver/`:
@@ -140,14 +140,15 @@ cmake -S . -B build-win32 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_ASM_COMPILER=i686-w64-mingw32-gcc
 cmake --build build-win32 -j4
 
-# 64-bit Windows: CLI/VST2/CLAP. The CLI still needs the separately built
-# 32-bit worker executable at run time unless ECWSYNTH_BUILD_WORKER=OFF.
+# 64-bit Windows: CLI/VST2/CLAP. The CLI needs the separately built
+# 32-bit worker executable at run time only for mapped VxD/WDM selections.
 cmake -S . -B build-win64 -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++
 cmake --build build-win64 -j4
 
 # Linux (native x86_64 shown; add -m32 compiler/linker flags for i386).
-# The default worker-backed x86_64 CLI runs the 32-bit worker under Wine.
+# The x86_64 CLI runs the compiled CTAUD9X engine in-process; mapped
+# VxD/WDM driver selections run the 32-bit worker under Wine.
 cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
 cmake --build build-linux -j4
 

@@ -41,6 +41,9 @@ std::unique_ptr<SynthBackend> createSynthBackend(
     const std::filesystem::path& ecwPath,
     const std::filesystem::path& workerPath = {});
 
-bool directNativeBackendAvailable();
+// Engine label for host diagnostics before a backend is constructed; mirrors
+// createSynthBackend()'s routing ("native direct", "native compiled", or
+// "native worker").
+const char* plannedEngineLabel(DriverKind kind, EngineMode mode);
 
 } // namespace ecwcli

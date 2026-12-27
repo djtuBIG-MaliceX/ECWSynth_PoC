@@ -538,8 +538,8 @@ int runCli(int argc, char** argv)
 
     std::unique_ptr<SynthHost> synth;
     try {
-        const char* engineLabel = directNativeBackendAvailable()
-            ? "native direct" : "native worker";
+        const char* engineLabel = plannedEngineLabel(
+            wdm ? DriverKind::wdm : DriverKind::vxd, engineMode);
         std::cerr << "Loading " << driverLabel << " (" << engineLabel
                   << ") and ECW bank...\n";
         const auto t0 = std::chrono::steady_clock::now();
